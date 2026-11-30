@@ -47,7 +47,7 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-11-30 · `pending` · uv environment, face-detection test dataset, compatibility fixes
+## 2026-11-30 · `be74fac` · uv environment, face-detection test dataset, compatibility fixes
 
 ### Added
 - `pyproject.toml`, `uv.lock` and `.python-version`: a reproducible uv environment with Python

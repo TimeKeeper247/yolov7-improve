@@ -1,0 +1,11 @@
+# Face detection test dataset (Roboflow export, YOLO format, CC BY 4.0)
+# https://universe.roboflow.com/duval-longa/face-detection-vswnd-kjnxv
+# 4344 train / 1318 valid images; labels live in the sibling labels/ dirs.
+# Local, machine-specific path: edit if the dataset lives elsewhere.
+
+train: /home/duvallonga/train_data/testing/face_detection/images/train
+val: /home/duvallonga/train_data/testing/face_detection/images/valid
+test: /home/duvallonga/train_data/testing/face_detection/images/valid  # no separate test split
+
+nc: 1
+names: ['face']

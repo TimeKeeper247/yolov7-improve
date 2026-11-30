@@ -1,0 +1,103 @@
+# Changelog
+
+This file tracks how **yolov7-improve** diverges from the official
+[WongKinYiu/yolov7](https://github.com/WongKinYiu/yolov7). It records milestones and substantial
+changes, so anyone comparing results against upstream (or against an earlier state of this fork)
+can see what changed and when.
+
+## How to use this changelog
+
+**What gets an entry.** One entry per commit that changes how the code behaves or how results
+come out:
+
+- model architecture or model behaviour (modules, heads, configs, re-parameterization)
+- the training pipeline (loss, label assignment, optimizer, schedule, augmentation, data loading)
+- evaluation (metrics, NMS, test protocol): anything that affects comparability of numbers
+- export / deployment paths
+- the environment and dependencies (versions that change numerics or which code paths run)
+- milestones (e.g. the first working version of a new feature, a benchmark baseline)
+
+Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entry.
+
+**Order.** Newest entry first, directly below this guide.
+
+**Entry format.** Copy this template and leave out the subsections you don't need:
+
+```markdown
+## YYYY-MM-DD · `abc1234` · Short title of the change
+
+### Added
+- New capability, file or flag, plus a short reason.
+### Changed
+- Existing behaviour that now works differently. Say what it was before and what it is now,
+  and flag anything that makes old checkpoints or metrics non-comparable.
+### Fixed
+- Bug and symptom → cause → fix.
+### Removed
+- What was removed and what to use instead.
+```
+
+- **Date:** the commit date (`git log -1 --format=%ad --date=short`).
+- **Hash:** the short commit hash. A commit can't contain its own hash, so write the entry with
+  `pending` in that slot and commit it. Then replace `pending` with the real hash
+  (`git log -1 --format=%h`) in the next commit, for example when you add the next entry.
+- Name the files, flags and config keys involved, so the entry can be searched for.
+- If the entry adds a user-facing improvement, also add a row to the
+  **Improvements over official YOLOv7** table in `README.md`.
+
+---
+
+## 2026-11-30 · `pending` · uv environment, face-detection test dataset, compatibility fixes
+
+### Added
+- `pyproject.toml`, `uv.lock` and `.python-version`: a reproducible uv environment with Python
+  3.11, `torch 2.5.1+cu124`, `torchvision 0.20.1+cu124` and `numpy 1.23.5`. The versions are
+  chosen so the upstream code runs unmodified: torch < 2.6 keeps `torch.load(weights_only=False)`
+  for pickled checkpoints, numpy < 1.24 still has `np.int`, and the cu124 wheels support Pascal
+  GPUs (GTX 10xx). An `export` dependency group (onnx, onnxsim, onnxruntime, coremltools,
+  onnx-graphsurgeon) is installed by default.
+- `data/face_detection.yaml`: a 1-class face dataset (4344 train / 1318 val images) used as the
+  local test dataset for training and evaluation. It holds a machine-specific absolute path.
+- `weights/` directory (tracked through `.gitkeep`; `*.pt` files stay gitignored) as the place
+  for downloaded and pretrained weights.
+- `CHANGELOG.md` (this file).
+
+### Changed
+- `requirements.txt` is now generated from `uv.lock`
+  (`uv export --frozen --no-hashes --no-group export --no-emit-project -o requirements.txt`)
+  instead of being maintained by hand. Upstream's `protobuf<4.21.3` and `numpy<1.24` pins are
+  replaced by the exact locked versions.
+- `README.md` is rewritten around the uv workflow and this fork, with an empty
+  "Improvements over official YOLOv7" section.
+- `.gitignore` no longer ignores `.python-version`, so the Python pin is committed.
+
+### Fixed
+- `utils/google_utils.py` `attempt_download`: automatic weight download always failed.
+  Upstream's only release (`v0.1`) is a pre-release, so `/releases/latest` returns 404, and the
+  `git tag` fallback crashed with `IndexError` because this fork has no tags. It now reads the
+  `/releases` list (with a timeout), falls back to tag `v0.1`, and lists the `*_training.pt`
+  assets in the offline fallback.
+- `train.py`, `train_aux.py`: multi-GPU DDP was broken under torch ≥ 2.0.
+  `torch.distributed.launch` now passes `--local-rank` (dashed), which argparse rejected, and
+  `torchrun` passes the rank only through `LOCAL_RANK`, so DDP mode was silently skipped. The
+  scripts now accept `--local-rank` / `--local_rank` and default to `$LOCAL_RANK`.
+- `utils/general.py` `check_requirements` (called by `hubconf.py`): it ignored environment
+  markers, so it demanded Windows-only packages on Linux, and it ran whichever `pip` was first
+  on `PATH`, which could install into a different interpreter. It now evaluates markers and
+  installs through `sys.executable -m pip`.
+- `utils/loss.py` `ComputeLossAuxOTA` (`build_targets`, `build_targets2`) and
+  `ComputeLossBinOTA.build_targets`: `train_aux.py` crashed on the first batch with
+  `RuntimeError: indices should be either on cpu or on the same device`. `from_which_layer` was
+  created on the CPU and then indexed with a CUDA mask. It is now created on `targets.device`.
+  Upstream had already fixed this in `ComputeLossOTA` only. The loss values are unchanged.
+- `export.py` CoreML: coremltools ≥ 7 converts to `mlprogram` by default, which can't be saved
+  as `.mlmodel`, so the export failed. The export now passes `convert_to='neuralnetwork'`, which
+  restores the `.mlmodel` output and the `--int8`/`--fp16` quantisation path. CoreML export with
+  `--grid` still fails (coremltools can't convert the in-place grid decode); the other formats
+  are unaffected.
+
+## 2023-11-03 · `a207844` · Fork baseline
+
+- The fork starts from upstream `WongKinYiu/yolov7` `main` at `a207844` (the last upstream
+  commit), with the full upstream history kept. No code changes. All later entries are relative
+  to this point.

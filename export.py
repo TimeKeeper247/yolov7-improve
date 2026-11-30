@@ -86,7 +86,10 @@ if __name__ == '__main__':
 
         print('\nStarting CoreML export with coremltools %s...' % ct.__version__)
         # convert model from torchscript and apply pixel scaling as per detect.py
-        ct_model = ct.convert(ts, inputs=[ct.ImageType('image', shape=img.shape, scale=1 / 255.0, bias=[0, 0, 0])])
+        # coremltools>=7 defaults to the mlprogram format (.mlpackage only); keep the classic
+        # neuralnetwork format so the .mlmodel output and quantize_weights below still work.
+        ct_model = ct.convert(ts, inputs=[ct.ImageType('image', shape=img.shape, scale=1 / 255.0, bias=[0, 0, 0])],
+                              convert_to='neuralnetwork')
         bits, mode = (8, 'kmeans_lut') if opt.int8 else (16, 'linear') if opt.fp16 else (32, None)
         if bits < 32:
             if sys.platform.lower() == 'darwin':  # quantization only supported on macOS

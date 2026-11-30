@@ -8,6 +8,7 @@ import platform
 import random
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -100,7 +101,10 @@ def check_requirements(requirements='requirements.txt', exclude=()):
         if not file.exists():
             print(f"{prefix} {file.resolve()} not found, check failed.")
             return
-        requirements = [f'{x.name}{x.specifier}' for x in pkg.parse_requirements(file.open()) if x.name not in exclude]
+        # Skip entries whose environment marker excludes this platform (e.g. win32-only packages in
+        # the uv-exported requirements.txt); upstream dropped markers and demanded them everywhere.
+        requirements = [f'{x.name}{x.specifier}' for x in pkg.parse_requirements(file.open())
+                        if x.name not in exclude and (x.marker is None or x.marker.evaluate())]
     else:  # list or tuple of packages
         requirements = [x for x in requirements if x not in exclude]
 
@@ -111,7 +115,8 @@ def check_requirements(requirements='requirements.txt', exclude=()):
         except Exception as e:  # DistributionNotFound or VersionConflict if requirements not met
             n += 1
             print(f"{prefix} {e.req} not found and is required by YOLOR, attempting auto-update...")
-            print(subprocess.check_output(f"pip install '{e.req}'", shell=True).decode())
+            # Install into the running interpreter, not whichever `pip` happens to be first on PATH.
+            print(subprocess.check_output([sys.executable, '-m', 'pip', 'install', str(e.req)]).decode())
 
     if n:  # if packages updated
         source = file.resolve() if 'file' in locals() else requirements

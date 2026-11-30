@@ -22,13 +22,19 @@ def attempt_download(file, repo='WongKinYiu/yolov7'):
 
     if not file.exists():
         try:
-            response = requests.get(f'https://api.github.com/repos/{repo}/releases/latest').json()  # github api
-            assets = [x['name'] for x in response['assets']]  # release assets
-            tag = response['tag_name']  # i.e. 'v1.0'
-        except:  # fallback plan
-            assets = ['yolov7.pt', 'yolov7-tiny.pt', 'yolov7x.pt', 'yolov7-d6.pt', 'yolov7-e6.pt', 
-                      'yolov7-e6e.pt', 'yolov7-w6.pt']
-            tag = subprocess.check_output('git tag', shell=True).decode().split()[-1]
+            # Upstream's only release (v0.1) is flagged as a pre-release, which /releases/latest
+            # skips (404), so take the newest entry of the full release list instead.
+            response = requests.get(f'https://api.github.com/repos/{repo}/releases', timeout=10).json()
+            assets = [x['name'] for x in response[0]['assets']]  # release assets
+            tag = response[0]['tag_name']  # i.e. 'v1.0'
+        except (requests.RequestException, ValueError, LookupError, TypeError):  # fallback plan
+            assets = ['yolov7.pt', 'yolov7-tiny.pt', 'yolov7x.pt', 'yolov7-d6.pt', 'yolov7-e6.pt',
+                      'yolov7-e6e.pt', 'yolov7-w6.pt', 'yolov7_training.pt', 'yolov7x_training.pt',
+                      'yolov7-w6_training.pt', 'yolov7-e6_training.pt', 'yolov7-d6_training.pt',
+                      'yolov7-e6e_training.pt']
+            # This fork carries no git tags (upstream's `git tag` fallback crashes here), so pin
+            # the upstream release tag that hosts the weights.
+            tag = 'v0.1'
 
         name = file.name
         if name in assets:

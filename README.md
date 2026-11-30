@@ -1,23 +1,241 @@
-# Official YOLOv7
+# YOLOv7 *With Improvements*
 
-Implementation of paper - [YOLOv7: Trainable bag-of-freebies sets new state-of-the-art for real-time object detectors](https://arxiv.org/abs/2207.02696)
+A fork of the official [WongKinYiu/yolov7](https://github.com/WongKinYiu/yolov7). It adds
+improvements to the detector, the training pipeline and evaluation, plus a reproducible
+[uv](https://docs.astral.sh/uv/) environment. Paper:
+[YOLOv7: Trainable bag-of-freebies sets new state-of-the-art for real-time object detectors](https://arxiv.org/abs/2207.02696)
 
-[![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/yolov7-trainable-bag-of-freebies-sets-new/real-time-object-detection-on-coco)](https://paperswithcode.com/sota/real-time-object-detection-on-coco?p=yolov7-trainable-bag-of-freebies-sets-new)
-[![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue)](https://huggingface.co/spaces/akhaliq/yolov7)
-<a href="https://colab.research.google.com/gist/AlexeyAB/b769f5795e65fdab80086f6cb7940dae/yolov7detection.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a>
 [![arxiv.org](http://img.shields.io/badge/cs.CV-arXiv%3A2207.02696-B31B1B.svg)](https://arxiv.org/abs/2207.02696)
+[![Upstream](https://img.shields.io/badge/upstream-WongKinYiu%2Fyolov7-blue)](https://github.com/WongKinYiu/yolov7)
+
+- **What changed relative to upstream, and when:** [CHANGELOG.md](CHANGELOG.md), with one entry
+  per substantial commit and a guide on how to write entries at the top.
+- **Baseline:** upstream `main` at `a207844`. Anything not listed below or in the changelog
+  behaves exactly like upstream.
+
+## Improvements over official YOLOv7
+
+Features this fork adds on top of upstream YOLOv7. Environment and compatibility fixes are
+recorded in the [changelog](CHANGELOG.md), not here.
+
+| Feature | Description | Usage / flag | Changelog entry |
+| :-- | :-- | :-- | :-- |
+| *(none yet)* | | | |
+
+## Setup
+
+Requirements:
+- Linux with an NVIDIA GPU and a driver that supports CUDA 12.4. Tested on 2× GTX 1080 Ti
+  (Pascal, sm_61) with driver 580.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
+```shell
+uv sync                       # creates .venv: Python 3.11, torch 2.5.1+cu124, + export tools
+uv sync --no-group export     # same, without the ONNX/CoreML export dependencies
+uv run python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+How to work in this repo:
+- Run every command **from the repo root** through `uv run python <script>.py ...`. The scripts
+  import `models.*` / `utils.*` and read `cfg/`, `data/` with relative paths.
+- If another virtualenv is active in your shell, uv prints a `VIRTUAL_ENV ... does not match`
+  warning and uses `.venv` anyway. The warning is harmless.
+- **Why the versions are pinned:** the upstream code pickles whole `nn.Module`s into checkpoints,
+  which `torch.load` refuses by default from torch 2.6 on. It also uses `np.int`, which numpy
+  1.24 removed. numpy < 1.24 in turn needs Python ≤ 3.11. The cu124 torch wheels still support
+  Pascal GPUs. Don't bump `torch`, `numpy` or Python without porting those code paths first.
+- **Dependencies:** `pyproject.toml` + `uv.lock` are the source of truth. `requirements.txt` is
+  generated (`hubconf.py` checks it at load time), so regenerate it after any lock change:
+  ```shell
+  uv add "pkg~=X.Y"     # or: uv lock --upgrade-package pkg
+  uv export --frozen --no-hashes --no-group export --no-emit-project -o requirements.txt
+  ```
+
+Pretrained weights are downloaded automatically into the path you pass to `--weights` when the
+file is missing and its name matches an asset of the upstream
+[v0.1 release](https://github.com/WongKinYiu/yolov7/releases/tag/v0.1). Keep them in `weights/`;
+`*.pt` files are gitignored.
+
+| Use | Files |
+| :-- | :-- |
+| Inference / evaluation (re-parameterized) | `yolov7.pt` `yolov7x.pt` `yolov7-w6.pt` `yolov7-e6.pt` `yolov7-d6.pt` `yolov7-e6e.pt` `yolov7-tiny.pt` |
+| Fine-tuning (training checkpoints) | `yolov7_training.pt` `yolov7x_training.pt` `yolov7-w6_training.pt` `yolov7-e6_training.pt` `yolov7-d6_training.pt` `yolov7-e6e_training.pt` `yolov7-tiny.pt` |
+
+## Datasets
+
+A dataset is described by a YAML file in `data/`:
+
+```yaml
+train: /abs/path/images/train     # dir of images, a .txt list of image paths, or a list of either
+val: /abs/path/images/valid
+test: /abs/path/images/valid      # optional; used by test.py --task test
+nc: 1
+names: ['face']
+```
+
+Labels use the YOLO format: one `.txt` per image with one row per object,
+`class cx cy w h`, normalised to 0–1 (polygon rows are converted to boxes). A label file's path is
+the image path with `/images/` replaced by `/labels/`. Images without objects get an empty label
+file or no file at all. The first run writes a `labels/<split>.cache` file next to the labels;
+delete it if you change the labels.
+
+| Dataset YAML | What it is |
+| :-- | :-- |
+| `data/face_detection.yaml` | **Local test dataset**: 1 class (`face`), 4344 train / 1318 val images (Roboflow export). It uses an absolute, machine-specific path, so edit it on another machine. |
+| `data/coco.yaml` | MS COCO 2017. Run `bash scripts/get_coco.sh` to download into `./coco`. The pycocotools evaluation also needs [annotations](http://images.cocodataset.org/annotations/annotations_trainval2017.zip) in `./coco/annotations/instances_val2017.json`. |
+
+## Training
+
+Outputs go to `runs/train/<name>/`: `weights/{best,last}.pt`, `results.txt`/`results.png`,
+`hyp.yaml`, `opt.yaml` and plots. `--weights ''` trains from scratch. `nc` in the model cfg is
+overridden by the dataset YAML automatically, so the stock cfgs work for any class count.
+
+Face dataset (single GPU):
+
+```shell
+# yolov7-tiny, fine-tuned from the pretrained tiny weights
+uv run python train.py --weights weights/yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml \
+    --data data/face_detection.yaml --hyp data/hyp.scratch.tiny.yaml \
+    --epochs 100 --batch-size 32 --img-size 640 640 --device 0 --workers 8 --name face-tiny
+
+# yolov7, transfer learning from the training checkpoint
+uv run python train.py --weights weights/yolov7_training.pt --cfg cfg/training/yolov7.yaml \
+    --data data/face_detection.yaml --hyp data/hyp.scratch.custom.yaml \
+    --epochs 100 --batch-size 16 --img-size 640 640 --device 0 --workers 8 --name face-yolov7
+
+# P6 models (w6/e6/d6/e6e) need train_aux.py (auxiliary heads); they're meant for 1280 input
+uv run python train_aux.py --weights weights/yolov7-w6_training.pt --cfg cfg/training/yolov7-w6.yaml \
+    --data data/face_detection.yaml --hyp data/hyp.scratch.custom.yaml \
+    --epochs 100 --batch-size 8 --img-size 1280 1280 --device 0 --workers 8 --name face-w6
+```
+
+COCO from scratch:
+
+```shell
+uv run python train.py --workers 8 --device 0 --batch-size 32 --data data/coco.yaml --img 640 640 \
+    --cfg cfg/training/yolov7.yaml --weights '' --name yolov7 --hyp data/hyp.scratch.p5.yaml
+uv run python train_aux.py --workers 8 --device 0 --batch-size 16 --data data/coco.yaml --img 1280 1280 \
+    --cfg cfg/training/yolov7-w6.yaml --weights '' --name yolov7-w6 --hyp data/hyp.scratch.p6.yaml
+```
+
+Multi-GPU (DDP). `--batch-size` is the total across GPUs:
+
+```shell
+uv run torchrun --nproc_per_node 2 --master_port 9527 train.py --device 0,1 --sync-bn \
+    --batch-size 64 --workers 8 --data data/face_detection.yaml --img 640 640 \
+    --cfg cfg/training/yolov7-tiny.yaml --weights weights/yolov7-tiny.pt \
+    --hyp data/hyp.scratch.tiny.yaml --name face-tiny-ddp
+```
+
+Useful flags:
+- `--resume [path/to/last.pt]` resumes an interrupted run.
+- `--freeze N` freezes the first N layers.
+- `--cache-images` caches images in RAM.
+- `--rect` uses rectangular batches.
+- `--multi-scale` varies the image size by ±50%.
+- `--single-cls` treats all classes as one.
+- `--adam` uses Adam instead of SGD.
+- `--evolve` runs hyperparameter evolution.
+
+Hyperparameter files are `data/hyp.scratch.{p5,p6,tiny,custom}.yaml`. Setting `loss_ota: 0`
+switches from the OTA loss to the faster plain YOLOv5-style `ComputeLoss`.
+
+## Evaluation
+
+```shell
+# face dataset (val split), using a trained checkpoint
+uv run python test.py --data data/face_detection.yaml --weights runs/train/face-tiny/weights/best.pt \
+    --img 640 --batch 32 --conf 0.001 --iou 0.65 --device 0 --task val --name face-tiny-val
+
+# COCO val, official weights (add --save-json to run pycocotools)
+uv run python test.py --data data/coco.yaml --img 640 --batch 32 --conf 0.001 --iou 0.65 --device 0 \
+    --weights weights/yolov7.pt --name yolov7_640_val
+```
+
+It reports P, R, mAP@.5 and mAP@.5:.95, and writes plots (PR/F1 curves, confusion matrix) to
+`runs/test/<name>/`. Other `--task` values:
+- `speed` benchmarks latency.
+- `study` sweeps image sizes.
+
+`--v5-metric` uses YOLOv5's AP interpolation instead of the 101-point COCO one.
+
+## Inference
+
+```shell
+uv run python detect.py --weights weights/yolov7.pt --conf 0.25 --img-size 640 --source inference/images --device 0
+uv run python detect.py --weights runs/train/face-tiny/weights/best.pt --conf 0.25 --img-size 640 \
+    --source /home/duvallonga/train_data/testing/face_detection/images/valid --device 0 --name face
+```
+
+`--source` accepts:
+- an image or video file
+- a directory or glob
+- `0` for a webcam
+- an RTSP/HTTP stream
+- a `.txt` list of any of these
+
+Results go to `runs/detect/<name>/`. `--save-txt` / `--save-conf` also write labels. The model is
+TorchScript-traced by default, which writes `traced_model.pt` to the current directory; pass
+`--no-trace` to skip that.
+
+From Python, use torch.hub with the local repo:
+
+```python
+import torch
+model = torch.hub.load(".", "custom", "weights/yolov7.pt", source="local")  # run from repo root
+results = model("inference/images/zidane.jpg")
+results.print()
+```
 
 <div align="center">
     <a href="./">
-        <img src="./figure/performance.png" width="79%"/>
+        <img src="./figure/horses_prediction.jpg" width="59%"/>
     </a>
 </div>
 
-## Web Demo
+## Export
 
-- Integrated into [Huggingface Spaces 🤗](https://huggingface.co/spaces/akhaliq/yolov7) using Gradio. Try out the Web Demo [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue)](https://huggingface.co/spaces/akhaliq/yolov7)
+`export.py` writes TorchScript (`.torchscript.pt`), TorchScript-Lite (`.torchscript.ptl`), ONNX
+(`.onnx`) and CoreML (`.mlmodel`) files next to the weights file.
 
-## Performance 
+```shell
+# plain export (all formats)
+uv run python export.py --weights weights/yolov7-tiny.pt --img-size 640 640
+
+# ONNX with NMS built in, for onnxruntime
+uv run python export.py --weights weights/yolov7-tiny.pt --grid --end2end --simplify \
+    --topk-all 100 --iou-thres 0.65 --conf-thres 0.35 --img-size 640 640 --max-wh 640
+
+# ONNX with the TensorRT EfficientNMS plugin (omit --max-wh); build the engine with trtexec
+uv run python export.py --weights weights/yolov7-tiny.pt --grid --end2end --simplify \
+    --topk-all 100 --iou-thres 0.65 --conf-thres 0.35 --img-size 640 640
+/usr/src/tensorrt/bin/trtexec --onnx=weights/yolov7-tiny.onnx --saveEngine=yolov7-tiny-nms.trt --fp16
+```
+
+Other flags:
+- `--dynamic` / `--dynamic-batch` make the ONNX axes dynamic.
+- `--include-nms` appends the TensorRT NMS plugin through onnx-graphsurgeon.
+- `--fp16` / `--int8` quantise the CoreML model only.
+
+CoreML export only works without `--grid`. With `--grid`, the CoreML step fails, and export.py
+reports the failure and writes the other formats anyway. Ignore the
+`Failed to load _MLModelProxy` lines on Linux; that's coremltools' macOS-only runtime.
+
+[`deploy/triton-inference-server/`](deploy/triton-inference-server/) has a gRPC client for
+serving a `--grid --end2end --dynamic-batch` TensorRT engine on Triton.
+
+Notebooks in [`tools/`](tools/) cover:
+- [re-parameterization](tools/reparameterization.ipynb), which converts `cfg/training`
+  checkpoints into `cfg/deploy` models
+- ONNX, TensorRT and CoreML inference
+- comparisons against YOLOv5
+
+## Upstream reference
+
+The rest of this README is kept from upstream for reference. The pose, mask, segmentation and u6
+variants live on **upstream** branches and are not part of this fork.
+
+### Upstream performance (MS COCO)
 
 MS COCO
 
@@ -31,159 +249,7 @@ MS COCO
 | [**YOLOv7-D6**](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-d6.pt) | 1280 | **56.6%** | **74.0%** | **61.8%** | 44 *fps* | 15.0 *ms* |
 | [**YOLOv7-E6E**](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-e6e.pt) | 1280 | **56.8%** | **74.4%** | **62.1%** | 36 *fps* | 18.7 *ms* |
 
-## Installation
-
-Docker environment (recommended)
-<details><summary> <b>Expand</b> </summary>
-
-``` shell
-# create the docker container, you can change the share memory size if you have more.
-nvidia-docker run --name yolov7 -it -v your_coco_path/:/coco/ -v your_code_path/:/yolov7 --shm-size=64g nvcr.io/nvidia/pytorch:21.08-py3
-
-# apt install required packages
-apt update
-apt install -y zip htop screen libgl1-mesa-glx
-
-# pip install required packages
-pip install seaborn thop
-
-# go to code folder
-cd /yolov7
-```
-
-</details>
-
-## Testing
-
-[`yolov7.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7.pt) [`yolov7x.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7x.pt) [`yolov7-w6.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-w6.pt) [`yolov7-e6.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-e6.pt) [`yolov7-d6.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-d6.pt) [`yolov7-e6e.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-e6e.pt)
-
-``` shell
-python test.py --data data/coco.yaml --img 640 --batch 32 --conf 0.001 --iou 0.65 --device 0 --weights yolov7.pt --name yolov7_640_val
-```
-
-You will get the results:
-
-```
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.51206
- Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.69730
- Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.55521
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.35247
- Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.55937
- Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.66693
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.38453
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.63765
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.68772
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = 0.53766
- Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.73549
- Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.83868
-```
-
-To measure accuracy, download [COCO-annotations for Pycocotools](http://images.cocodataset.org/annotations/annotations_trainval2017.zip) to the `./coco/annotations/instances_val2017.json`
-
-## Training
-
-Data preparation
-
-``` shell
-bash scripts/get_coco.sh
-```
-
-* Download MS COCO dataset images ([train](http://images.cocodataset.org/zips/train2017.zip), [val](http://images.cocodataset.org/zips/val2017.zip), [test](http://images.cocodataset.org/zips/test2017.zip)) and [labels](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/coco2017labels-segments.zip). If you have previously used a different version of YOLO, we strongly recommend that you delete `train2017.cache` and `val2017.cache` files, and redownload [labels](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/coco2017labels-segments.zip) 
-
-Single GPU training
-
-``` shell
-# train p5 models
-python train.py --workers 8 --device 0 --batch-size 32 --data data/coco.yaml --img 640 640 --cfg cfg/training/yolov7.yaml --weights '' --name yolov7 --hyp data/hyp.scratch.p5.yaml
-
-# train p6 models
-python train_aux.py --workers 8 --device 0 --batch-size 16 --data data/coco.yaml --img 1280 1280 --cfg cfg/training/yolov7-w6.yaml --weights '' --name yolov7-w6 --hyp data/hyp.scratch.p6.yaml
-```
-
-Multiple GPU training
-
-``` shell
-# train p5 models
-python -m torch.distributed.launch --nproc_per_node 4 --master_port 9527 train.py --workers 8 --device 0,1,2,3 --sync-bn --batch-size 128 --data data/coco.yaml --img 640 640 --cfg cfg/training/yolov7.yaml --weights '' --name yolov7 --hyp data/hyp.scratch.p5.yaml
-
-# train p6 models
-python -m torch.distributed.launch --nproc_per_node 8 --master_port 9527 train_aux.py --workers 8 --device 0,1,2,3,4,5,6,7 --sync-bn --batch-size 128 --data data/coco.yaml --img 1280 1280 --cfg cfg/training/yolov7-w6.yaml --weights '' --name yolov7-w6 --hyp data/hyp.scratch.p6.yaml
-```
-
-## Transfer learning
-
-[`yolov7_training.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7_training.pt) [`yolov7x_training.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7x_training.pt) [`yolov7-w6_training.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-w6_training.pt) [`yolov7-e6_training.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-e6_training.pt) [`yolov7-d6_training.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-d6_training.pt) [`yolov7-e6e_training.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-e6e_training.pt)
-
-Single GPU finetuning for custom dataset
-
-``` shell
-# finetune p5 models
-python train.py --workers 8 --device 0 --batch-size 32 --data data/custom.yaml --img 640 640 --cfg cfg/training/yolov7-custom.yaml --weights 'yolov7_training.pt' --name yolov7-custom --hyp data/hyp.scratch.custom.yaml
-
-# finetune p6 models
-python train_aux.py --workers 8 --device 0 --batch-size 16 --data data/custom.yaml --img 1280 1280 --cfg cfg/training/yolov7-w6-custom.yaml --weights 'yolov7-w6_training.pt' --name yolov7-w6-custom --hyp data/hyp.scratch.custom.yaml
-```
-
-## Re-parameterization
-
-See [reparameterization.ipynb](tools/reparameterization.ipynb)
-
-## Inference
-
-On video:
-``` shell
-python detect.py --weights yolov7.pt --conf 0.25 --img-size 640 --source yourvideo.mp4
-```
-
-On image:
-``` shell
-python detect.py --weights yolov7.pt --conf 0.25 --img-size 640 --source inference/images/horses.jpg
-```
-
-<div align="center">
-    <a href="./">
-        <img src="./figure/horses_prediction.jpg" width="59%"/>
-    </a>
-</div>
-
-
-## Export
-
-**Pytorch to CoreML (and inference on MacOS/iOS)** <a href="https://colab.research.google.com/github/WongKinYiu/yolov7/blob/main/tools/YOLOv7CoreML.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a>
-
-**Pytorch to ONNX with NMS (and inference)** <a href="https://colab.research.google.com/github/WongKinYiu/yolov7/blob/main/tools/YOLOv7onnx.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a>
-```shell
-python export.py --weights yolov7-tiny.pt --grid --end2end --simplify \
-        --topk-all 100 --iou-thres 0.65 --conf-thres 0.35 --img-size 640 640 --max-wh 640
-```
-
-**Pytorch to TensorRT with NMS (and inference)** <a href="https://colab.research.google.com/github/WongKinYiu/yolov7/blob/main/tools/YOLOv7trt.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a>
-
-```shell
-wget https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-tiny.pt
-python export.py --weights ./yolov7-tiny.pt --grid --end2end --simplify --topk-all 100 --iou-thres 0.65 --conf-thres 0.35 --img-size 640 640
-git clone https://github.com/Linaom1214/tensorrt-python.git
-python ./tensorrt-python/export.py -o yolov7-tiny.onnx -e yolov7-tiny-nms.trt -p fp16
-```
-
-**Pytorch to TensorRT another way** <a href="https://colab.research.google.com/gist/AlexeyAB/fcb47ae544cf284eb24d8ad8e880d45c/yolov7trtlinaom.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab"></a> <details><summary> <b>Expand</b> </summary>
-
-
-```shell
-wget https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-tiny.pt
-python export.py --weights yolov7-tiny.pt --grid --include-nms
-git clone https://github.com/Linaom1214/tensorrt-python.git
-python ./tensorrt-python/export.py -o yolov7-tiny.onnx -e yolov7-tiny-nms.trt -p fp16
-
-# Or use trtexec to convert ONNX to TensorRT engine
-/usr/src/tensorrt/bin/trtexec --onnx=yolov7-tiny.onnx --saveEngine=yolov7-tiny-nms.trt --fp16
-```
-
-</details>
-
-Tested with: Python 3.7.13, Pytorch 1.12.0+cu113
-
-## Pose estimation
+### Pose estimation
 
 [`code`](https://github.com/WongKinYiu/yolov7/tree/pose) [`yolov7-w6-pose.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-w6-pose.pt)
 
@@ -196,7 +262,7 @@ See [keypoint.ipynb](https://github.com/WongKinYiu/yolov7/blob/main/tools/keypoi
 </div>
 
 
-## Instance segmentation (with NTU)
+### Instance segmentation (with NTU)
 
 [`code`](https://github.com/WongKinYiu/yolov7/tree/mask) [`yolov7-mask.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-mask.pt)
 
@@ -208,7 +274,7 @@ See [instance.ipynb](https://github.com/WongKinYiu/yolov7/blob/main/tools/instan
     </a>
 </div>
 
-## Instance segmentation
+### Instance segmentation
 
 [`code`](https://github.com/WongKinYiu/yolov7/tree/u7/seg) [`yolov7-seg.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-seg.pt)
 
@@ -218,7 +284,7 @@ YOLOv7 for instance segmentation (YOLOR + YOLOv5 + YOLACT)
 | :-- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | **YOLOv7-seg** | 640 | **51.4%** | **69.4%** | **55.8%** | **41.5%** | **65.5%** | **43.7%** |
 
-## Anchor free detection head
+### Anchor free detection head
 
 [`code`](https://github.com/WongKinYiu/yolov7/tree/u6) [`yolov7-u6.pt`](https://github.com/WongKinYiu/yolov7/releases/download/v0.1/yolov7-u6.pt)
 
@@ -229,7 +295,7 @@ YOLOv7 with decoupled TAL head (YOLOR + YOLOv5 + YOLOv6)
 | **YOLOv7-u6** | 640 | **52.6%** | **69.7%** | **57.3%** |
 
 
-## Citation
+### Citation
 
 ```
 @inproceedings{wang2023yolov7,
@@ -250,7 +316,7 @@ YOLOv7 with decoupled TAL head (YOLOR + YOLOv5 + YOLOv6)
 ```
 
 
-## Teaser
+### Teaser
 
 YOLOv7-semantic & YOLOv7-panoptic & YOLOv7-caption
 
@@ -292,7 +358,7 @@ YOLOv7-3d-detection & YOLOv7-lidar & YOLOv7-road (with NTUT)
 </div>
 
 
-## Acknowledgements
+### Acknowledgements
 
 <details><summary> <b>Expand</b> </summary>
 

@@ -1,0 +1,56 @@
+[project]
+name = "yolov7-improve"
+version = "0.1.0"
+description = "YOLOv7 fork with improvements (based on WongKinYiu/yolov7)"
+readme = "README.md"
+license = { file = "LICENSE.md" }
+# Pinned to 3.11: numpy<1.24 (needed by upstream code: np.int) has no wheels for 3.12+.
+requires-python = "==3.11.*"
+dependencies = [
+    # torch 2.5.x: last minor where torch.load defaults to weights_only=False (upstream
+    # checkpoints are pickled nn.Modules). cu124 wheels still support Pascal (sm_61, GTX 10xx).
+    "torch~=2.5.1",
+    "torchvision~=0.20.1",
+    # Upstream uses np.int / np.float (removed in 1.24).
+    "numpy~=1.23.5",
+    "matplotlib~=3.10",
+    "opencv-python~=4.11",
+    "pillow~=13.0",
+    "pyyaml~=6.0",
+    "requests~=2.34",
+    "scipy~=1.15",
+    "tqdm~=4.70",
+    "tensorboard~=2.21",
+    "pandas~=2.3",
+    "seaborn~=0.13",
+    "ipython~=9.19",
+    "psutil~=7.2",
+    "thop~=0.1.1",
+    "pycocotools~=2.0",
+    # utils/general.py imports pkg_resources (removed from setuptools 81+).
+    "setuptools~=80.10",
+]
+
+[dependency-groups]
+# Needed by export.py (ONNX / end2end / CoreML). Installed by default; skip with --no-group export.
+export = [
+    "onnx~=1.23",
+    "onnxsim~=0.8",
+    "onnxruntime~=1.32",
+    "coremltools~=9.0",
+    "onnx-graphsurgeon~=0.6.1",
+]
+
+[tool.uv]
+# Script repo, not an installable package.
+package = false
+default-groups = ["export"]
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }

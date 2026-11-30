@@ -731,6 +731,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                     scale=hyp["scale"],
                     shear=hyp["shear"],
                     perspective=hyp["perspective"],
+                    rot90=hyp.get("rot90", 0.0),
                 )
 
             # img, labels = self.albumentations(img, labels)
@@ -968,6 +969,7 @@ def load_mosaic(self, index):
         scale=self.hyp["scale"],
         shear=self.hyp["shear"],
         perspective=self.hyp["perspective"],
+        rot90=self.hyp.get("rot90", 0.0),
         border=self.mosaic_border,
     )  # border to remove
 
@@ -1056,6 +1058,7 @@ def load_mosaic9(self, index):
         scale=self.hyp["scale"],
         shear=self.hyp["shear"],
         perspective=self.hyp["perspective"],
+        rot90=self.hyp.get("rot90", 0.0),
         border=self.mosaic_border,
     )  # border to remove
 
@@ -1292,7 +1295,10 @@ def random_perspective(
     shear=10,
     perspective=0.0,
     border=(0, 0),
+    rot90=0.0,
 ):
+    # rot90: probability of an extra random 90/180/270 deg turn on top of +/- degrees
+    # scale: scalar s -> gain in (1 - s, 1.1 + s) (upstream), or (gain_min, gain_max)
     # torchvision.transforms.RandomAffine(degrees=(-10, 10), translate=(.1, .1), scale=(.9, 1.1), shear=(-10, 10))
     # targets = [cls, xyxy]
 
@@ -1312,9 +1318,16 @@ def random_perspective(
     # Rotation and Scale
     R = np.eye(3)
     a = random.uniform(-degrees, degrees)
-    # a += random.choice([-180, -90, 0, 90])  # add 90deg rotations to small rotations
-    s = random.uniform(1 - scale, 1.1 + scale)
-    # s = 2 ** random.uniform(-scale, scale)
+    if random.random() < rot90:
+        # Right-angle turns map axis-aligned boxes onto axis-aligned boxes exactly, so
+        # labels stay tight. On a non-square canvas (rect mode) a 90/270 turn would crop
+        # the image, so only 180 is allowed there.
+        a += 90 * (random.choice((1, 2, 3)) if width == height else 2)
+    if isinstance(scale, (list, tuple)):  # explicit (gain_min, gain_max)
+        scale_lo, scale_hi = scale
+    else:  # upstream scalar form
+        scale_lo, scale_hi = 1 - scale, 1.1 + scale
+    s = random.uniform(scale_lo, scale_hi)
     R[:2] = cv2.getRotationMatrix2D(angle=a, center=(0, 0), scale=s)
 
     # Shear

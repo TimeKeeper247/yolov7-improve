@@ -47,6 +47,24 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
+## 2026-11-30 · `pending` · Right-angle rotation augmentation, explicit scale range
+
+### Added
+- Hyp key `rot90` (probability): `utils/datasets.py` `random_perspective` adds a random
+  90/180/270° turn on top of `degrees`. Axis-aligned boxes map exactly onto axis-aligned boxes,
+  so labels stay tight, unlike arbitrary-angle `degrees`, where rotated corners make boxes loose.
+  On a non-square canvas (`--rect`, no mosaic) only 180° is used, because 90/270 would crop the
+  image. A missing key reads as 0, so old hyp files and checkpoint `hyp.yaml`s are unaffected.
+  The key is also added to the `--evolve` meta in `train.py` / `train_aux.py` (range 0–1) and as
+  `rot90: 0.0` to `hyp.scratch.p5/p6/custom.yaml`.
+- Hyp key `scale` also accepts `[gain_min, gain_max]`. The scalar form keeps the upstream range
+  `(1 - s, 1.1 + s)`. The list form is not supported by `--evolve`.
+
+### Changed
+- `data/hyp.scratch.tiny.yaml`: `rot90: 0.75` (0/90/180/270° with 25% each) and
+  `scale: [0.75, 1.5]` (was `0.5`, i.e. 0.5–1.6). Results trained with this hyp file are not
+  comparable with upstream yolov7-tiny training.
+
 ## 2026-11-30 · `be74fac` · uv environment, face-detection test dataset, compatibility fixes
 
 ### Added

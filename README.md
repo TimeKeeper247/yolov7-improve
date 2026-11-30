@@ -20,7 +20,8 @@ recorded in the [changelog](CHANGELOG.md), not here.
 
 | Feature | Description | Usage / flag | Changelog entry |
 | :-- | :-- | :-- | :-- |
-| *(none yet)* | | | |
+| Right-angle rotation augmentation | Random 90/180/270° rotation of training images. Unlike `degrees`, boxes stay tight because axis-aligned boxes map exactly onto axis-aligned boxes. Combined with `fliplr` it covers all 8 orientations. | hyp key `rot90: <probability>` (e.g. `0.75` in `data/hyp.scratch.tiny.yaml`) | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
+| Explicit scale range | `scale` accepts `[gain_min, gain_max]` as well as upstream's scalar `s` (→ `1-s … 1.1+s`). | hyp key `scale: [0.75, 1.5]` | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
 
 ## Setup
 

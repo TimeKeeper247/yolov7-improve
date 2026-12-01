@@ -47,7 +47,24 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-11-30 · `pending` · Right-angle rotation augmentation, explicit scale range
+## 2026-12-01 · `pending` · Class-balanced classification loss
+
+### Added
+- Hyp key `cls_balance` (a power, 0 = off). It sets a per-class BCE `pos_weight` for the
+  classification loss: `pos_weight_c = cls_pw * (n_max / n_c) ** cls_balance`, where `n_c` is the
+  number of class-`c` boxes in the training labels (from `model.class_weights`, which
+  `train.py` / `train_aux.py` attach). The most frequent class keeps `cls_pw` and rarer classes
+  are upweighted: with a 99:1 split, `0.5` gives `[1, ~10]` and `1.0` gives `[1, 99]`. This helps
+  with strong class imbalance. It is computed by `cls_pos_weight` in `utils/loss.py` and used by
+  all four loss classes (`ComputeLoss`, `ComputeLossOTA`, `ComputeLossAuxOTA`,
+  `ComputeLossBinOTA`), so it covers P5 OTA, `loss_ota: 0`, P6 aux training and the validation
+  loss. When it is enabled, training logs the per-class weights once.
+- A missing key reads as 0, so old hyp files and checkpoint `hyp.yaml`s are unaffected. The key
+  is added as `cls_balance: 0.0` (right after `cls_pw`) to all four `hyp.scratch.*.yaml` files and
+  to the `--evolve` meta in `train.py` / `train_aux.py` (range 0–1). It has no effect on
+  single-class data: the cls loss only runs when `nc > 1`.
+
+## 2026-11-30 · `6ec188a` · Right-angle rotation augmentation, explicit scale range
 
 ### Added
 - Hyp key `rot90` (probability): `utils/datasets.py` `random_perspective` adds a random

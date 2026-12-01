@@ -23,6 +23,23 @@ def smooth_BCE(
     return 1.0 - 0.5 * eps, 0.5 * eps
 
 
+def cls_pos_weight(model, h, device):
+    """Returns the BCE pos_weight for the class loss.
+
+    `cls_pw`, times `(n_max / n_c) ** cls_balance` per class when `cls_balance > 0`, so the
+    most frequent class keeps `cls_pw` and rarer classes are upweighted. `n_c` comes from
+    `model.class_weights` (inverse class frequency, attached in train.py / train_aux.py).
+    A missing `cls_balance` key or missing class weights give the upstream scalar `[cls_pw]`.
+    """
+    pw = torch.tensor([h["cls_pw"]], device=device)
+    power = h.get("cls_balance", 0.0)
+    cw = getattr(model, "class_weights", None)
+    if power > 0 and cw is not None and cw.numel():
+        w = cw.to(device=device, dtype=torch.float32) ** power
+        pw = pw * w / w.min()  # majority class -> 1, rarer classes upweighted
+    return pw
+
+
 class BCEBlurWithLogitsLoss(nn.Module):
     # BCEwithLogitLoss() with reduced missing label effects.
     def __init__(self, alpha=0.05):
@@ -472,9 +489,7 @@ class ComputeLoss:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(
-            pos_weight=torch.tensor([h["cls_pw"]], device=device)
-        )
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
         BCEobj = nn.BCEWithLogitsLoss(
             pos_weight=torch.tensor([h["obj_pw"]], device=device)
         )
@@ -650,9 +665,7 @@ class ComputeLossOTA:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(
-            pos_weight=torch.tensor([h["cls_pw"]], device=device)
-        )
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
         BCEobj = nn.BCEWithLogitsLoss(
             pos_weight=torch.tensor([h["obj_pw"]], device=device)
         )
@@ -996,9 +1009,7 @@ class ComputeLossBinOTA:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(
-            pos_weight=torch.tensor([h["cls_pw"]], device=device)
-        )
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
         BCEobj = nn.BCEWithLogitsLoss(
             pos_weight=torch.tensor([h["obj_pw"]], device=device)
         )
@@ -1407,9 +1418,7 @@ class ComputeLossAuxOTA:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(
-            pos_weight=torch.tensor([h["cls_pw"]], device=device)
-        )
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
         BCEobj = nn.BCEWithLogitsLoss(
             pos_weight=torch.tensor([h["obj_pw"]], device=device)
         )

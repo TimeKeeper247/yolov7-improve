@@ -22,6 +22,7 @@ recorded in the [changelog](CHANGELOG.md), not here.
 | :-- | :-- | :-- | :-- |
 | Right-angle rotation augmentation | Random 90/180/270° rotation of training images. Unlike `degrees`, boxes stay tight because axis-aligned boxes map exactly onto axis-aligned boxes. Combined with `fliplr` it covers all 8 orientations. | hyp key `rot90: <probability>` (e.g. `0.75` in `data/hyp.scratch.tiny.yaml`) | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
 | Explicit scale range | `scale` accepts `[gain_min, gain_max]` as well as upstream's scalar `s` (→ `1-s … 1.1+s`). | hyp key `scale: [0.75, 1.5]` | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
+| Class-balanced cls loss | Per-class BCE `pos_weight = cls_pw * (n_max / n_c) ** power`, from training-label class counts, against strong class imbalance. Rare classes are upweighted and the most frequent class is left unchanged. Applies to every loss (OTA, non-OTA, P6 aux). | hyp key `cls_balance: <power>`: `0` off (default), `0.5` sqrt-damped, `1.0` full inverse frequency | [2026-12-01 · Class-balanced classification loss](CHANGELOG.md) |
 
 ## Setup
 

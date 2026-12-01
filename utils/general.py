@@ -274,6 +274,20 @@ def labels_to_class_weights(labels, nc=80):
     return torch.from_numpy(weights)
 
 
+def mean_object_size(dataset, imgsz):
+    """Mean object size sqrt(w * h) in pixels over all labels, after letterbox resizing to imgsz.
+
+    The NWD paper's constant C is the dataset's average absolute object size. Scaling follows
+    utils/autoanchor.py check_anchors. Returns 12.8 (the paper's AI-TOD value) if there are no labels.
+    """
+    shapes = imgsz * dataset.shapes / dataset.shapes.max(1, keepdims=True)
+    wh = [lab[:, 3:5] * s for s, lab in zip(shapes, dataset.labels) if len(lab)]  # pixels
+    if not wh:
+        return 12.8
+    wh = np.concatenate(wh)
+    return float(np.sqrt(wh[:, 0] * wh[:, 1]).mean())
+
+
 def labels_to_image_weights(labels, nc=80, class_weights=np.ones(80)):
     # Produces image weights based on class_weights and image contents
     class_counts = np.array([np.bincount(x[:, 0].astype(np.int32), minlength=nc) for x in labels])
@@ -472,8 +486,39 @@ def clip_coords(boxes, img_shape):
     boxes[:, 3].clamp_(0, img_shape[0])  # y2
 
 
-def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=1e-7):
+def _alpha_pow(t, alpha, eps):
+    # Alpha-IoU power transform of a penalty term; identity (bit-exact) when alpha == 1
+    return t if alpha == 1 else (t + eps).pow(alpha)
+
+
+def bbox_iou(
+    box1,
+    box2,
+    x1y1x2y2=True,
+    GIoU=False,
+    DIoU=False,
+    CIoU=False,
+    SIoU=False,
+    EIoU=False,
+    WIoU=False,
+    Focal=False,
+    alpha=1,
+    gamma=0.5,
+    eps=1e-7,
+):
     # Returns the IoU of box1 to box2. box1 is 4, box2 is nx4
+    # Variants (at most one flag): GIoU, DIoU, CIoU, SIoU, EIoU, WIoU; none = plain IoU.
+    # alpha != 1 gives the Alpha-IoU power transform (arXiv:2110.13675); with alpha == 1 and
+    # Focal == False, IoU/GIoU/DIoU/CIoU are bit-identical to upstream YOLOv7.
+    # Returns: a tensor (the IoU-family value), except
+    #   Focal=True: a tuple (value, inter / union ** gamma) for the Focal-EIoU style re-weighting;
+    #   WIoU=True:  a tuple (iou, r_wiou), r_wiou = exp(rho2 / c2.detach()) is the Wise-IoU
+    #               distance attention term R_WIoU (arXiv:2301.10051 eq. 17); only the enclosing-box
+    #               term c2 = W_g^2 + H_g^2 is detached, as in the paper. The caller forms
+    #               L_WIoU = r_wiou * (1 - iou) and the v2/v3 focusing factors (see loss.WIoU).
+    #               Focal is not supported with WIoU.
+    if WIoU and Focal:
+        raise RuntimeError("WIoU do not support Focal.")
     box2 = box2.T
 
     # Get the coordinates of bounding boxes
@@ -497,33 +542,85 @@ def bbox_iou(box1, box2, x1y1x2y2=True, GIoU=False, DIoU=False, CIoU=False, eps=
     union = w1 * h1 + w2 * h2 - inter + eps
 
     iou = inter / union
+    if alpha != 1:
+        iou = iou.pow(alpha)  # alpha iou
 
-    if GIoU or DIoU or CIoU:
+    if CIoU or DIoU or GIoU or EIoU or SIoU or WIoU:
         cw = torch.max(b1_x2, b2_x2) - torch.min(
             b1_x1, b2_x1
         )  # convex (smallest enclosing box) width
         ch = torch.max(b1_y2, b2_y2) - torch.min(b1_y1, b2_y1)  # convex height
-        if CIoU or DIoU:  # Distance or Complete IoU https://arxiv.org/abs/1911.08287v1
-            c2 = cw**2 + ch**2 + eps  # convex diagonal squared
+        if (
+            CIoU or DIoU or EIoU or SIoU or WIoU
+        ):  # Distance or Complete IoU https://arxiv.org/abs/1911.08287v1
+            c2 = cw**2 + ch**2  # convex diagonal squared
             rho2 = (
                 (b2_x1 + b2_x2 - b1_x1 - b1_x2) ** 2 + (b2_y1 + b2_y2 - b1_y1 - b1_y2) ** 2
             ) / 4  # center distance squared
-            if DIoU:
-                return iou - rho2 / c2  # DIoU
-            elif (
+            if alpha != 1:
+                c2 = c2**alpha
+                rho2 = rho2**alpha
+            c2 = c2 + eps
+            if (
                 CIoU
             ):  # https://github.com/Zzh-tju/DIoU-SSD-pytorch/blob/master/utils/box/box_utils.py#L47
                 v = (4 / math.pi**2) * torch.pow(
                     torch.atan(w2 / (h2 + eps)) - torch.atan(w1 / (h1 + eps)), 2
                 )
                 with torch.no_grad():
-                    alpha = v / (v - iou + (1 + eps))
-                return iou - (rho2 / c2 + v * alpha)  # CIoU
+                    ciou_alpha = v / (v - iou + (1 + eps))
+                out = iou - (rho2 / c2 + _alpha_pow(v * ciou_alpha, alpha, eps))  # CIoU
+            elif EIoU:
+                rho_w2 = ((b2_x2 - b2_x1) - (b1_x2 - b1_x1)) ** 2
+                rho_h2 = ((b2_y2 - b2_y1) - (b1_y2 - b1_y1)) ** 2
+                cw2 = torch.pow(cw**2 + eps, alpha)
+                ch2 = torch.pow(ch**2 + eps, alpha)
+                out = iou - (rho2 / c2 + rho_w2 / cw2 + rho_h2 / ch2)  # EIoU
+            elif SIoU:
+                # SIoU Loss https://arxiv.org/pdf/2205.12740.pdf
+                s_cw = (b2_x1 + b2_x2 - b1_x1 - b1_x2) * 0.5 + eps
+                s_ch = (b2_y1 + b2_y2 - b1_y1 - b1_y2) * 0.5 + eps
+                sigma = torch.pow(s_cw**2 + s_ch**2, 0.5)
+                sin_alpha_1 = torch.abs(s_cw) / sigma
+                sin_alpha_2 = torch.abs(s_ch) / sigma
+                threshold = pow(2, 0.5) / 2
+                sin_alpha = torch.where(sin_alpha_1 > threshold, sin_alpha_2, sin_alpha_1)
+                angle_cost = torch.cos(torch.arcsin(sin_alpha) * 2 - math.pi / 2)
+                rho_x = (s_cw / cw) ** 2
+                rho_y = (s_ch / ch) ** 2
+                siou_gamma = angle_cost - 2  # not the Focal gamma
+                distance_cost = 2 - torch.exp(siou_gamma * rho_x) - torch.exp(siou_gamma * rho_y)
+                omiga_w = torch.abs(w1 - w2) / torch.max(w1, w2)
+                omiga_h = torch.abs(h1 - h2) / torch.max(h1, h2)
+                shape_cost = torch.pow(1 - torch.exp(-1 * omiga_w), 4) + torch.pow(
+                    1 - torch.exp(-1 * omiga_h), 4
+                )
+                out = iou - torch.pow(0.5 * (distance_cost + shape_cost) + eps, alpha)  # SIoU
+            elif WIoU:
+                # https://arxiv.org/abs/2301.10051: detach only the enclosing-box term (eq. 17)
+                return iou, torch.exp(rho2 / c2.detach())
+            else:
+                out = iou - rho2 / c2  # DIoU
         else:  # GIoU https://arxiv.org/pdf/1902.09630.pdf
             c_area = cw * ch + eps  # convex area
-            return iou - (c_area - union) / c_area  # GIoU
+            out = iou - _alpha_pow((c_area - union) / c_area, alpha, eps)  # GIoU
     else:
-        return iou  # IoU
+        out = iou  # IoU
+    if Focal:
+        return out, torch.pow(inter / (union + eps), gamma)
+    return out
+
+
+def bbox_nwd(box1, box2, c, eps=1e-7):
+    """Normalized Gaussian Wasserstein Distance (arXiv:2110.13389, eqs. 7-8), elementwise.
+    box1, box2: (n, 4) xywh in the same units as c. Returns similarity in (0, 1]."""
+    # W2^2 = dcx^2 + dcy^2 + (dw^2 + dh^2) / 4 ; NWD = exp(-sqrt(W2^2) / c)
+    w2sq = (
+        (box1[:, 0] - box2[:, 0]) ** 2
+        + (box1[:, 1] - box2[:, 1]) ** 2
+        + ((box1[:, 2] - box2[:, 2]) ** 2 + (box1[:, 3] - box2[:, 3]) ** 2) / 4
+    )
+    return torch.exp(-torch.sqrt(w2sq + eps) / c)
 
 
 def bbox_alpha_iou(
@@ -612,6 +709,19 @@ def box_iou(box1, box2):
         .prod(2)
     )
     return inter / (area1[:, None] + area2 - inter)  # iou = inter / (area1 + area2 - inter)
+
+
+def box_nwd(box1, box2, c, eps=1e-7):
+    """Pairwise Normalized Gaussian Wasserstein Distance (arXiv:2110.13389, eqs. 7-8).
+    box1 (n, 4), box2 (m, 4): xywh in the same units as c. Returns an (n, m) similarity in (0, 1]."""
+    b1 = box1[:, None]
+    b2 = box2[None]
+    w2sq = (
+        (b1[..., 0] - b2[..., 0]) ** 2
+        + (b1[..., 1] - b2[..., 1]) ** 2
+        + ((b1[..., 2] - b2[..., 2]) ** 2 + (b1[..., 3] - b2[..., 3]) ** 2) / 4
+    )
+    return torch.exp(-torch.sqrt(w2sq + eps) / c)
 
 
 def wh_iou(wh1, wh2):

@@ -4,7 +4,17 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from utils.general import bbox_iou, bbox_alpha_iou, box_iou, box_giou, box_diou, box_ciou, xywh2xyxy
+from utils.general import (
+    bbox_iou,
+    bbox_alpha_iou,
+    bbox_nwd,
+    box_iou,
+    box_giou,
+    box_diou,
+    box_ciou,
+    box_nwd,
+    xywh2xyxy,
+)
 from utils.torch_utils import is_parallel
 
 
@@ -28,6 +38,89 @@ def cls_pos_weight(model, h, device):
         w = cw.to(device=device, dtype=torch.float32) ** power
         pw = pw * w / w.min()  # majority class -> 1, rarer classes upweighted
     return pw
+
+
+class WIoU:
+    """Wise-IoU box loss, versions 1-3 (arXiv:2301.10051).
+
+    v1: L = R_WIoU * L_IoU (eq. 17). v2 (eq. 20): L = beta ** gamma * L_v1, with
+    beta = L_IoU* / mean(L_IoU) the outlier degree (* = detached). v3 (eq. 22): L = r * L_v1 with
+    r = beta / (delta * alpha ** (beta - delta)) (non-monotonic focusing). mean(L_IoU) is an
+    exponential running mean with the given momentum. It only updates when autograd is enabled,
+    so the validation loss in test.py (which runs under no_grad) leaves it untouched.
+
+    Attributes:
+        mean: Running mean of L_IoU (a tensor created lazily on the input's device), or None.
+    """
+
+    def __init__(self, version=3, momentum=1 - 0.5 ** (1 / 7000), alpha=1.9, delta=3.0, gamma=0.5):
+        self.version = version
+        self.momentum = momentum
+        self.alpha = alpha
+        self.delta = delta
+        self.gamma = gamma
+        self.mean = None
+
+    def __call__(self, pbox, tbox):
+        """Returns (per-box loss (n,), iou (n,)) for xywh boxes (n, 4) in grid units."""
+        iou, r_wiou = bbox_iou(pbox.T, tbox, x1y1x2y2=False, WIoU=True)
+        l_iou = 1.0 - iou
+        loss = r_wiou * l_iou  # v1
+        if self.version > 1:
+            if self.mean is None:
+                self.mean = torch.ones((), device=l_iou.device, dtype=torch.float32)
+            beta = l_iou.detach() / self.mean
+            if self.version == 2:
+                loss = loss * beta**self.gamma
+            else:
+                loss = loss * beta / (self.delta * self.alpha ** (beta - self.delta))
+            if torch.is_grad_enabled():
+                m = self.momentum
+                self.mean = (1 - m) * self.mean + m * l_iou.detach().mean()
+        return loss, iou
+
+
+class BoxLoss:
+    """Box regression loss: CIoU (upstream) or Wise-IoU, optionally blended with NWD.
+
+    Hyperparameters read from `h`: `wiou` (0 = CIoU, 1/2/3 = Wise-IoU version), `wiou_momentum`,
+    `nwd_weight` (NWD share of the box loss and objectness target), `nwd_assign` (NWD share of the
+    OTA assignment cost) and `nwd_c` (NWD constant C in pixels). With the defaults it reproduces
+    upstream exactly.
+    """
+
+    def __init__(self, h):
+        self.nwd_weight = h.get("nwd_weight", 0.0)
+        self.nwd_assign = h.get("nwd_assign", 0.0)
+        self.nwd_c = h.get("nwd_c") or 12.8
+        v = int(h.get("wiou", 0))
+        self.wiou = WIoU(v, momentum=h.get("wiou_momentum", 1 - 0.5 ** (1 / 7000))) if v else None
+
+    def __call__(self, pbox, tbox, stride):
+        """Returns (box loss term, q): q (n,) is the detached quality used as objectness target.
+
+        pbox, tbox: (n, 4) xywh in grid units; stride converts them to pixels for NWD.
+        """
+        if self.wiou is None:
+            iou = bbox_iou(pbox.T, tbox, x1y1x2y2=False, CIoU=True)  # iou(prediction, target)
+            lbox = (1.0 - iou).mean()  # iou loss
+        else:
+            loss, iou = self.wiou(pbox, tbox)
+            lbox = loss.mean()
+        q = iou.detach().clamp(0)
+        w = self.nwd_weight
+        if w > 0:
+            nwd = bbox_nwd(pbox * stride, tbox * stride, self.nwd_c)  # C is in pixels
+            lbox = (1 - w) * lbox + w * (1.0 - nwd).mean()
+            q = (1 - w) * q + w * nwd.detach()
+        return lbox, q
+
+    def assign_iou(self, pair_wise_iou, txywh, pxywh):
+        """Blends the pairwise IoU with pairwise NWD (xywh in pixels) for the OTA cost."""
+        a = self.nwd_assign
+        if a == 0:
+            return pair_wise_iou
+        return (1 - a) * pair_wise_iou + a * box_nwd(txywh, pxywh, self.nwd_c)
 
 
 class BCEBlurWithLogitsLoss(nn.Module):
@@ -491,8 +584,9 @@ class ComputeLoss:
             h,
             autobalance,
         )
-        for k in "na", "nc", "nl", "anchors":
+        for k in "na", "nc", "nl", "anchors", "stride":
             setattr(self, k, getattr(det, k))
+        self.box_loss = BoxLoss(h)
 
     def __call__(self, p, targets):  # predictions, targets, model
         device = targets.device
@@ -516,15 +610,11 @@ class ComputeLoss:
                 pxy = ps[:, :2].sigmoid() * 2.0 - 0.5
                 pwh = (ps[:, 2:4].sigmoid() * 2) ** 2 * anchors[i]
                 pbox = torch.cat((pxy, pwh), 1)  # predicted box
-                iou = bbox_iou(
-                    pbox.T, tbox[i], x1y1x2y2=False, CIoU=True
-                )  # iou(prediction, target)
-                lbox += (1.0 - iou).mean()  # iou loss
+                lbox_i, q = self.box_loss(pbox, tbox[i], self.stride[i])
+                lbox += lbox_i
 
                 # Objectness
-                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * iou.detach().clamp(0).type(
-                    tobj.dtype
-                )  # iou ratio
+                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * q.type(tobj.dtype)  # iou ratio
 
                 # Classification
                 if self.nc > 1:  # cls loss (only if multiple classes)
@@ -655,6 +745,7 @@ class ComputeLossOTA:
         )
         for k in "na", "nc", "nl", "anchors", "stride":
             setattr(self, k, getattr(det, k))
+        self.box_loss = BoxLoss(h)
 
     def __call__(self, p, targets, imgs):  # predictions, targets, model
         device = targets.device
@@ -683,15 +774,11 @@ class ComputeLossOTA:
                 pbox = torch.cat((pxy, pwh), 1)  # predicted box
                 selected_tbox = targets[i][:, 2:6] * pre_gen_gains[i]
                 selected_tbox[:, :2] -= grid
-                iou = bbox_iou(
-                    pbox.T, selected_tbox, x1y1x2y2=False, CIoU=True
-                )  # iou(prediction, target)
-                lbox += (1.0 - iou).mean()  # iou loss
+                lbox_i, q = self.box_loss(pbox, selected_tbox, self.stride[i])
+                lbox += lbox_i
 
                 # Objectness
-                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * iou.detach().clamp(0).type(
-                    tobj.dtype
-                )  # iou ratio
+                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * q.type(tobj.dtype)  # iou ratio
 
                 # Classification
                 selected_tcls = targets[i][:, 1].long()
@@ -746,6 +833,7 @@ class ComputeLossOTA:
             txyxy = xywh2xyxy(txywh)
 
             pxyxys = []
+            pxywhs = []
             p_cls = []
             p_obj = []
             from_which_layer = []
@@ -777,8 +865,10 @@ class ComputeLossOTA:
                 pxywh = torch.cat([pxy, pwh], dim=-1)
                 pxyxy = xywh2xyxy(pxywh)
                 pxyxys.append(pxyxy)
+                pxywhs.append(pxywh)
 
             pxyxys = torch.cat(pxyxys, dim=0)
+            pxywhs = torch.cat(pxywhs, dim=0)
             if pxyxys.shape[0] == 0:
                 continue
             p_obj = torch.cat(p_obj, dim=0)
@@ -791,8 +881,9 @@ class ComputeLossOTA:
             all_anch = torch.cat(all_anch, dim=0)
 
             pair_wise_iou = box_iou(txyxy, pxyxys)
+            pair_wise_sim = self.box_loss.assign_iou(pair_wise_iou, txywh, pxywhs)
 
-            pair_wise_iou_loss = -torch.log(pair_wise_iou + 1e-8)
+            pair_wise_iou_loss = -torch.log(pair_wise_sim + 1e-8)
 
             top_k, _ = torch.topk(pair_wise_iou, min(10, pair_wise_iou.shape[1]), dim=1)
             dynamic_ks = torch.clamp(top_k.sum(1).int(), min=1)
@@ -1353,6 +1444,7 @@ class ComputeLossAuxOTA:
         )
         for k in "na", "nc", "nl", "anchors", "stride":
             setattr(self, k, getattr(det, k))
+        self.box_loss = BoxLoss(h)
 
     def __call__(self, p, targets, imgs):  # predictions, targets, model
         device = targets.device
@@ -1395,15 +1487,11 @@ class ComputeLossAuxOTA:
                 pbox = torch.cat((pxy, pwh), 1)  # predicted box
                 selected_tbox = targets[i][:, 2:6] * pre_gen_gains[i]
                 selected_tbox[:, :2] -= grid
-                iou = bbox_iou(
-                    pbox.T, selected_tbox, x1y1x2y2=False, CIoU=True
-                )  # iou(prediction, target)
-                lbox += (1.0 - iou).mean()  # iou loss
+                lbox_i, q = self.box_loss(pbox, selected_tbox, self.stride[i])
+                lbox += lbox_i
 
                 # Objectness
-                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * iou.detach().clamp(0).type(
-                    tobj.dtype
-                )  # iou ratio
+                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * q.type(tobj.dtype)  # iou ratio
 
                 # Classification
                 selected_tcls = targets[i][:, 1].long()
@@ -1428,15 +1516,13 @@ class ComputeLossAuxOTA:
                 pbox_aux = torch.cat((pxy_aux, pwh_aux), 1)  # predicted box
                 selected_tbox_aux = targets_aux[i][:, 2:6] * pre_gen_gains_aux[i]
                 selected_tbox_aux[:, :2] -= grid_aux
-                iou_aux = bbox_iou(
-                    pbox_aux.T, selected_tbox_aux, x1y1x2y2=False, CIoU=True
-                )  # iou(prediction, target)
-                lbox += 0.25 * (1.0 - iou_aux).mean()  # iou loss
+                lbox_aux, q_aux = self.box_loss(pbox_aux, selected_tbox_aux, self.stride[i])
+                lbox += 0.25 * lbox_aux
 
                 # Objectness
-                tobj_aux[b_aux, a_aux, gj_aux, gi_aux] = (
-                    1.0 - self.gr
-                ) + self.gr * iou_aux.detach().clamp(0).type(tobj_aux.dtype)  # iou ratio
+                tobj_aux[b_aux, a_aux, gj_aux, gi_aux] = (1.0 - self.gr) + self.gr * q_aux.type(
+                    tobj_aux.dtype
+                )  # iou ratio
 
                 # Classification
                 selected_tcls_aux = targets_aux[i][:, 1].long()
@@ -1484,6 +1570,7 @@ class ComputeLossAuxOTA:
             txyxy = xywh2xyxy(txywh)
 
             pxyxys = []
+            pxywhs = []
             p_cls = []
             p_obj = []
             from_which_layer = []
@@ -1517,8 +1604,10 @@ class ComputeLossAuxOTA:
                 pxywh = torch.cat([pxy, pwh], dim=-1)
                 pxyxy = xywh2xyxy(pxywh)
                 pxyxys.append(pxyxy)
+                pxywhs.append(pxywh)
 
             pxyxys = torch.cat(pxyxys, dim=0)
+            pxywhs = torch.cat(pxywhs, dim=0)
             if pxyxys.shape[0] == 0:
                 continue
             p_obj = torch.cat(p_obj, dim=0)
@@ -1531,8 +1620,9 @@ class ComputeLossAuxOTA:
             all_anch = torch.cat(all_anch, dim=0)
 
             pair_wise_iou = box_iou(txyxy, pxyxys)
+            pair_wise_sim = self.box_loss.assign_iou(pair_wise_iou, txywh, pxywhs)
 
-            pair_wise_iou_loss = -torch.log(pair_wise_iou + 1e-8)
+            pair_wise_iou_loss = -torch.log(pair_wise_sim + 1e-8)
 
             top_k, _ = torch.topk(pair_wise_iou, min(20, pair_wise_iou.shape[1]), dim=1)
             dynamic_ks = torch.clamp(top_k.sum(1).int(), min=1)
@@ -1639,6 +1729,7 @@ class ComputeLossAuxOTA:
             txyxy = xywh2xyxy(txywh)
 
             pxyxys = []
+            pxywhs = []
             p_cls = []
             p_obj = []
             from_which_layer = []
@@ -1672,8 +1763,10 @@ class ComputeLossAuxOTA:
                 pxywh = torch.cat([pxy, pwh], dim=-1)
                 pxyxy = xywh2xyxy(pxywh)
                 pxyxys.append(pxyxy)
+                pxywhs.append(pxywh)
 
             pxyxys = torch.cat(pxyxys, dim=0)
+            pxywhs = torch.cat(pxywhs, dim=0)
             if pxyxys.shape[0] == 0:
                 continue
             p_obj = torch.cat(p_obj, dim=0)
@@ -1686,8 +1779,9 @@ class ComputeLossAuxOTA:
             all_anch = torch.cat(all_anch, dim=0)
 
             pair_wise_iou = box_iou(txyxy, pxyxys)
+            pair_wise_sim = self.box_loss.assign_iou(pair_wise_iou, txywh, pxywhs)
 
-            pair_wise_iou_loss = -torch.log(pair_wise_iou + 1e-8)
+            pair_wise_iou_loss = -torch.log(pair_wise_sim + 1e-8)
 
             top_k, _ = torch.topk(pair_wise_iou, min(20, pair_wise_iou.shape[1]), dim=1)
             dynamic_ks = torch.clamp(top_k.sum(1).int(), min=1)

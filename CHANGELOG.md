@@ -47,7 +47,53 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-01 · `pending` · Class-balanced classification loss
+## 2026-12-01 · `pending` · Wise-IoU and NWD box loss, NWD in OTA assignment
+
+### Added
+- **Wise-IoU** box loss ([arXiv:2301.10051](https://arxiv.org/abs/2301.10051)), hyp key
+  `wiou: 0|1|2|3` (0 = upstream CIoU). v1 is `R_WIoU * L_IoU` with
+  `R_WIoU = exp(rho² / (W_g² + H_g²)*)`; only the enclosing-box term is detached (eq. 17). v2 adds
+  the monotonic focusing `(L_IoU / mean)^0.5`. v3 adds the non-monotonic focusing
+  `r = β / (δ α^(β-δ))` with `α = 1.9, δ = 3` (the paper's YOLOv7 values). The running mean of
+  `L_IoU` belongs to each loss instance, is updated only while gradients are enabled (so val loss
+  doesn't move it), and uses the paper's momentum `m = 1 - 0.05^(1/(t·n))` (eq. 23). Here `n` is
+  batches per epoch and `t = wiou_t × epochs` (hyp key `wiou_t`, default 0.3, which matches the
+  paper's t = 34 of 120). `train.py` / `train_aux.py` compute it as `hyp['wiou_momentum']`. Class
+  `WIoU` in `utils/loss.py`.
+- **NWD** (Normalized Gaussian Wasserstein Distance,
+  [arXiv:2110.13389](https://arxiv.org/abs/2110.13389)), `bbox_nwd` / `box_nwd` in
+  `utils/general.py`.
+  - Hyp key `nwd_weight` (0 = off) blends `1 - NWD` into the box loss,
+    `(1 - w)·L_box + w·L_NWD`. It also blends NWD into the objectness target,
+    `(1 - w)·IoU + w·NWD`.
+  - Hyp key `nwd_assign` (0 = off) blends NWD into the OTA label-assignment cost,
+    `-log((1 - a)·IoU + a·NWD)`. Dynamic-k is still computed from IoU, so the number of positives
+    per GT doesn't change. OTA's candidates come from the centre prior, so NWD only re-ranks them.
+    Expect a smaller effect than the paper's threshold-based assigner.
+  - Hyp key `nwd_c` sets the constant C in pixels. 0 (the default) computes the dataset's mean
+    object size √(w·h) at `--img-size` (`mean_object_size` in `utils/general.py`), as the paper
+    recommends (12.8 px for AI-TOD). NWD is always evaluated in pixels.
+- `BoxLoss` in `utils/loss.py` holds the box term (CIoU or WIoU, plus NWD) and the objectness
+  target. `ComputeLoss`, `ComputeLossOTA` and `ComputeLossAuxOTA` all use it. Lead and aux heads
+  share one WIoU running mean, as the paper prescribes. `ComputeLossBinOTA` stays CIoU.
+- `bbox_iou` gains SIoU, EIoU, WIoU, Focal-* and alpha-IoU variants. With the defaults
+  (`alpha=1`, `Focal=False`) IoU/GIoU/DIoU/CIoU are bit-identical to upstream.
+- The new hyp keys are in all four `data/hyp.scratch.*.yaml` files and in the `--evolve` `meta`
+  dicts. `hyp.scratch.tiny.yaml` enables `wiou: 3, nwd_weight: 0.15`. The other hyp files keep
+  upstream behaviour.
+
+### Changed
+- **`hyp.scratch.tiny.yaml` now trains with WIoU v3 + NWD (0.15) instead of CIoU.** Results are not
+  comparable with earlier tiny runs. With all the new keys at 0, the losses are identical to
+  before.
+- WIoU's `R_WIoU ∈ [1, e)` can make `box` loss values up to ~2.7× larger than CIoU early in
+  training. The `box` gain may need lowering.
+
+### Known limitations
+- The WIoU running mean is not checkpointed. `--resume` restarts it at 1.0. Under DDP each rank
+  keeps its own mean.
+
+## 2026-12-01 · `dc54dbd` · Class-balanced classification loss
 
 ### Added
 - Hyp key `cls_balance` (a power, 0 = off). It sets a per-class BCE `pos_weight` for the

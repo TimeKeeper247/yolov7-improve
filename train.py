@@ -28,7 +28,7 @@ from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
-    check_requirements, print_mutation, set_logging, one_cycle, colorstr
+    check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossOTA, cls_pos_weight
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
@@ -283,6 +283,9 @@ def train(hyp, opt, device, tb_writer=None):
     hyp['cls'] *= nc / 80. * 3. / nl  # scale to classes and layers
     hyp['obj'] *= (imgsz / 640) ** 2 * 3. / nl  # scale to image size and layers
     hyp['label_smoothing'] = opt.label_smoothing
+    hyp['wiou_momentum'] = 1 - 0.05 ** (1 / max(hyp.get('wiou_t', 0.3) * epochs * nb, 1))  # WIoU eq. 23
+    if (hyp.get('nwd_weight', 0.0) > 0 or hyp.get('nwd_assign', 0.0) > 0) and not hyp.get('nwd_c'):
+        hyp['nwd_c'] = mean_object_size(dataset, imgsz)  # NWD C = dataset mean object size (px)
     model.nc = nc  # attach number of classes to model
     model.hyp = hyp  # attach hyperparameters to model
     model.gr = 1.0  # iou loss ratio (obj_loss = 1.0 or iou)
@@ -290,6 +293,10 @@ def train(hyp, opt, device, tb_writer=None):
     if rank in [-1, 0] and hyp.get('cls_balance', 0.0) > 0:
         logger.info(f"cls_balance={hyp['cls_balance']}: class pos_weight "
                     f"{[round(x, 3) for x in cls_pos_weight(model, hyp, device).tolist()]}")
+    if rank in [-1, 0] and (hyp.get('wiou', 0) or hyp.get('nwd_weight', 0.0) > 0 or hyp.get('nwd_assign', 0.0) > 0):
+        logger.info(f"Box loss: WIoU v{int(hyp.get('wiou', 0))} (momentum {hyp['wiou_momentum']:.2e}), "
+                    f"NWD weight {hyp.get('nwd_weight', 0.0)} assign {hyp.get('nwd_assign', 0.0)} "
+                    f"C={hyp.get('nwd_c') or 12.8:.1f}px")
     model.names = names
 
     # Start training
@@ -637,6 +644,11 @@ if __name__ == '__main__':
                 'obj': (1, 0.2, 4.0),  # obj loss gain (scale with pixels)
                 'obj_pw': (1, 0.5, 2.0),  # obj BCELoss positive_weight
                 'iou_t': (0, 0.1, 0.7),  # IoU training threshold
+                'wiou': (0, 0, 3),  # box loss: 0=CIoU, 1/2/3=Wise-IoU v1/v2/v3
+                'wiou_t': (1, 0.05, 1.0),  # WIoU running-mean horizon (fraction of epochs)
+                'nwd_weight': (1, 0.0, 1.0),  # NWD share of box loss
+                'nwd_assign': (1, 0.0, 1.0),  # NWD share of OTA assignment cost
+                'nwd_c': (0, 0.0, 256.0),  # NWD constant C in pixels (0 = auto)
                 'anchor_t': (1, 2.0, 8.0),  # anchor-multiple threshold
                 'anchors': (2, 2.0, 10.0),  # anchors per output grid (0 to ignore)
                 'fl_gamma': (0, 0.0, 2.0),  # focal loss gamma (efficientDet default gamma=1.5)

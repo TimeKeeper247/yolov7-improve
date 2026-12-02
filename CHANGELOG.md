@@ -47,7 +47,38 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-01 · `pending` · Wise-IoU and NWD box loss, NWD in OTA assignment
+## 2026-12-02 · `pending` · Evaluation report files and error-mining script
+
+### Added
+- `test.py` report files (#4). Standalone runs (`--task val|test|train`) now write three files
+  to the run directory, alongside the existing console output:
+  - `per_class.csv`: P, R, mAP@.5 and mAP@.5:.95 per class, plus an `all` row.
+  - `size_recall.csv`: recall at `--report-conf` (default 0.25) per class and per GT-size bucket.
+    Buckets are √(w·h) in network-input pixels: <16, 16–32, 32–96, ≥96. A console table is
+    printed too.
+  - `confusion_pairs.csv`: true→pred counts and rates, misses (→ background) and false positives.
+    The top 10 class↔class confusions are printed.
+
+  `test()` gains `report=False, report_conf=0.25`. Per-epoch evals in `train.py` don't write
+  reports, and metrics and return values are unchanged.
+- `mine_errors.py` (#5) runs a model on a split and matches predictions to GT greedily by
+  confidence, IoU ≥ `--match-iou` against any class. Outputs:
+  - context crops (GT green, prediction red) in `confusion/<gt>__as__<pred>/`, `fn/<gt>/` and
+    `fp/<pred>/`, highest confidence first, at most `--max-per-group` per group
+  - `errors.csv` with every error in original-image pixels, for label review
+  - `summary.txt` with totals, a per-class table and the top confusion pairs
+
+  It checks that TP + confusion + FN equals the GT count.
+
+### Notes
+- This fork's `ConfusionMatrix` indexes `[true, pred]` for matches, `[nc, true]` for misses and
+  `[pred, nc]` for false positives. Upstream counts false positives only in images with at least
+  one match, so the FP rows in `confusion_pairs.csv` undercount. Use `mine_errors.py` for exact
+  FP numbers.
+- The report uses a separate confusion matrix that also sees images with no predictions. The
+  `confusion_matrix.png` plot is unchanged.
+
+## 2026-12-01 · `28d466a` · Wise-IoU and NWD box loss, NWD in OTA assignment
 
 ### Added
 - **Wise-IoU** box loss ([arXiv:2301.10051](https://arxiv.org/abs/2301.10051)), hyp key

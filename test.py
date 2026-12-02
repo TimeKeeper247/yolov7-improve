@@ -1,4 +1,5 @@
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,71 @@ from utils.general import coco80_to_coco91_class, check_dataset, check_file, che
 from utils.metrics import ap_per_class, ConfusionMatrix
 from utils.plots import plot_images, output_to_target, plot_study_txt
 from utils.torch_utils import select_device, time_synchronized, TracedModel
+
+
+SIZE_BUCKETS = (('<16', 0, 16), ('16-32', 16, 32), ('32-96', 32, 96), ('>=96', 96, float('inf')))  # GT sqrt(w*h), px
+
+
+def write_report(save_dir, names, nc, report_conf, report_gt, images_per_class, report_cm, seen,
+                 p, r, ap50, ap, ap_class, mp, mr, map50, map):
+    """Write per_class.csv, size_recall.csv and confusion_pairs.csv to save_dir."""
+    if report_gt:
+        gt_cls, gt_size, gt_conf = (np.concatenate([x[i].numpy() for x in report_gt]) for i in range(3))
+    else:
+        gt_cls, gt_size, gt_conf = np.zeros(0), np.zeros(0), np.zeros(0)
+    gt_cls = gt_cls.astype(np.int64)
+    nt = np.bincount(gt_cls, minlength=nc)  # targets per class
+    save_dir = Path(save_dir)
+
+    # per_class.csv (same numbers as the printed table; classes without targets have empty metrics)
+    metrics = {int(c): (p[i], r[i], ap50[i], ap[i]) for i, c in enumerate(ap_class)}
+    with open(save_dir / 'per_class.csv', 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['class_id', 'class', 'images', 'targets', 'P', 'R', 'mAP50', 'mAP50_95'])
+        for c in range(nc):
+            w.writerow([c, names[c], images_per_class[c], nt[c], *metrics.get(c, ('', '', '', ''))])
+        w.writerow(['', 'all', seen, nt.sum(), mp, mr, map50, map])
+
+    # size_recall.csv + console table. Recall = share of GT with a same-class pred of conf >= report_conf matched at IoU > 0.5
+    hit = (gt_conf > 0) & (gt_conf >= report_conf)
+    buckets = [(n, (gt_size >= lo) & (gt_size < hi)) for n, lo, hi in SIZE_BUCKETS] + [('all', np.ones(len(gt_size), bool))]
+    rows = [(names[c], gt_cls == c) for c in range(nc) if nt[c]] + [('all', np.ones(len(gt_cls), bool))]
+    print(f'\nRecall at conf>={report_conf:g} (IoU>0.5) by GT size sqrt(w*h) in network-input px: recall (n targets)')
+    print(('%20s' + '%16s' * len(buckets)) % ('Class', *(b for b, _ in buckets)))
+    with open(save_dir / 'size_recall.csv', 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['class', 'bucket', 'targets', 'recall'])
+        for name, cmask in rows:
+            cells = []
+            for b, bmask in buckets:
+                m = cmask & bmask
+                n = int(m.sum())
+                w.writerow([name, b, n, '%.4f' % hit[m].mean() if n else ''])
+                cells.append('%.3f (%d)' % (hit[m].mean(), n) if n else '-')
+            print(('%20s' + '%16s' * len(cells)) % (name, *cells))
+
+    # confusion_pairs.csv. This repo's ConfusionMatrix is indexed [true, pred] for matched pairs, [nc, true] for
+    # missed GT and [pred, nc] for false positives (it differs from YOLOv5's [pred, true]). Its FP count only
+    # increments for images with at least one match, so FP rows undercount; mine_errors.py has exact numbers.
+    m = report_cm.matrix
+    pairs = []
+    for i in range(nc):
+        rate = lambda n, i=i: '%.4f' % (n / nt[i]) if nt[i] else ''
+        pairs += [(names[i], names[j], int(m[i, j]), rate(m[i, j])) for j in range(nc) if j != i and m[i, j]]
+        if m[nc, i]:
+            pairs.append((names[i], 'background', int(m[nc, i]), rate(m[nc, i])))  # missed
+        if m[i, nc]:
+            pairs.append(('background', names[i], int(m[i, nc]), ''))  # false positive
+    pairs.sort(key=lambda x: -x[2])
+    with open(save_dir / 'confusion_pairs.csv', 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['true_class', 'pred_class', 'count', 'rate'])
+        w.writerows(pairs)
+    top = [x for x in pairs if 'background' not in x[:2]][:10]
+    if top:
+        print('\nTop class confusions (true -> pred, count, rate)')
+        for t, pc, n, rt in top:
+            print('%20s -> %-20s %6d %8s' % (t, pc, n, rt))
 
 
 def test(data,
@@ -40,7 +106,9 @@ def test(data,
          half_precision=True,
          trace=False,
          is_coco=False,
-         v5_metric=False):
+         v5_metric=False,
+         report=False,  # write per_class.csv, size_recall.csv, confusion_pairs.csv to save_dir
+         report_conf=0.25):  # confidence threshold for the report files
     # Initialize/load model and set device
     training = model is not None
     if training:  # called by train.py
@@ -94,13 +162,16 @@ def test(data,
         print("Testing with YOLOv5 AP metric...")
     
     seen = 0
-    confusion_matrix = ConfusionMatrix(nc=nc)
+    confusion_matrix = ConfusionMatrix(nc=nc, conf=report_conf)  # conf == upstream default (0.25) unless changed
+    report_cm = ConfusionMatrix(nc=nc, conf=report_conf)  # report-only copy: also sees images without predictions
+    report_gt, images_per_class = [], np.zeros(nc, dtype=int)  # per-image (cls, size, max matched conf) of each GT
     names = {k: v for k, v in enumerate(model.names if hasattr(model, 'names') else model.module.names)}
     coco91class = coco80_to_coco91_class()
     s = ('%20s' + '%12s' * 6) % ('Class', 'Images', 'Labels', 'P', 'R', 'mAP@.5', 'mAP@.5:.95')
     p, r, f1, mp, mr, map50, map, t0, t1 = 0., 0., 0., 0., 0., 0., 0., 0., 0.
     loss = torch.zeros(3, device=device)
     jdict, stats, ap, ap_class, wandb_images = [], [], [], [], []
+    ap50 = []
     for batch_i, (img, targets, paths, shapes) in enumerate(tqdm(dataloader, desc=s)):
         img = img.to(device, non_blocking=True)
         img = img.half() if half else img.float()  # uint8 to fp16/32
@@ -132,10 +203,17 @@ def test(data,
             tcls = labels[:, 0].tolist() if nl else []  # target class
             path = Path(paths[si])
             seen += 1
+            if report:
+                for c in set(tcls):
+                    images_per_class[int(c)] += 1
 
             if len(pred) == 0:
                 if nl:
                     stats.append((torch.zeros(0, niou, dtype=torch.bool), torch.Tensor(), torch.Tensor(), tcls))
+                    if report:
+                        # GT size in network-input pixels (labels were scaled by width/height above, before scale_coords)
+                        report_gt.append((labels[:, 0].cpu(), torch.sqrt(labels[:, 3] * labels[:, 4]).cpu(), torch.zeros(nl)))
+                        report_cm.process_batch(pred, torch.cat((labels[:, 0:1], xywh2xyxy(labels[:, 1:5])), 1))
                 continue
 
             # Predictions
@@ -186,6 +264,9 @@ def test(data,
                 scale_coords(img[si].shape[1:], tbox, shapes[si][0], shapes[si][1])  # native-space labels
                 if plots:
                     confusion_matrix.process_batch(predn, torch.cat((labels[:, 0:1], tbox), 1))
+                if report:
+                    report_cm.process_batch(predn, torch.cat((labels[:, 0:1], tbox), 1))
+                    gt_conf = torch.zeros(nl)  # max conf of a same-class pred matched at IoU > iouv[0], else 0
 
                 # Per target class
                 for cls in torch.unique(tcls_tensor):
@@ -204,9 +285,15 @@ def test(data,
                             if d.item() not in detected_set:
                                 detected_set.add(d.item())
                                 detected.append(d)
+                                if report:  # preds are conf-sorted, so the first match is the highest-conf one
+                                    gt_conf[d.item()] = pred[pi[j], 4].item()
                                 correct[pi[j]] = ious[j] > iouv  # iou_thres is 1xn
                                 if len(detected) == nl:  # all targets already located in image
                                     break
+
+                if report:
+                    # GT size = sqrt(w*h) in network-input pixels (labels frame, before scale_coords to native shape)
+                    report_gt.append((labels[:, 0].cpu(), torch.sqrt(labels[:, 3] * labels[:, 4]).cpu(), gt_conf))
 
             # Append statistics (correct, conf, pcls, tcls)
             stats.append((correct.cpu(), pred[:, 4].cpu(), pred[:, 5].cpu(), tcls))
@@ -236,6 +323,11 @@ def test(data,
     if (verbose or (nc < 50 and not training)) and nc > 1 and len(stats):
         for i, c in enumerate(ap_class):
             print(pf % (names[c], seen, nt[c], p[i], r[i], ap50[i], ap[i]))
+
+    # Report files
+    if report:
+        write_report(save_dir, names, nc, report_conf, report_gt, images_per_class, report_cm, seen,
+                     p, r, ap50, ap, ap_class, mp, mr, map50, map)
 
     # Print speeds
     t = tuple(x / seen * 1E3 for x in (t0, t1, t0 + t1)) + (imgsz, imgsz, batch_size)  # tuple
@@ -309,6 +401,7 @@ if __name__ == '__main__':
     parser.add_argument('--exist-ok', action='store_true', help='existing project/name ok, do not increment')
     parser.add_argument('--no-trace', action='store_true', help='don`t trace model')
     parser.add_argument('--v5-metric', action='store_true', help='assume maximum recall as 1.0 in AP calculation')
+    parser.add_argument('--report-conf', type=float, default=0.25, help='confidence threshold for size recall / confusion report')
     opt = parser.parse_args()
     opt.save_json |= opt.data.endswith('coco.yaml')
     opt.data = check_file(opt.data)  # check file
@@ -330,7 +423,9 @@ if __name__ == '__main__':
              save_hybrid=opt.save_hybrid,
              save_conf=opt.save_conf,
              trace=not opt.no_trace,
-             v5_metric=opt.v5_metric
+             v5_metric=opt.v5_metric,
+             report=True,
+             report_conf=opt.report_conf
              )
 
     elif opt.task == 'speed':  # speed benchmarks

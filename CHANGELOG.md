@@ -47,7 +47,16 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-02 · `pending` · Evaluation report files and error-mining script
+## 2026-12-02 · `pending` · Warmup length follows `warmup_epochs` only
+
+### Changed
+- `train.py` / `train_aux.py`: warmup iterations are now `round(warmup_epochs * nb)`. Upstream used
+  `max(warmup_epochs * nb, 1000)`, so on small datasets the 1000-iteration floor overrode the hyp
+  (e.g. 50 batches/epoch → 20 warmup epochs, not 3). Warmup is now always `warmup_epochs` passes over
+  the data (fractions allowed, 0 disables it). Unchanged whenever `warmup_epochs * nb ≥ 1000`
+  (e.g. COCO); small-dataset runs are not comparable with runs from before this change.
+
+## 2026-12-02 · `9a94675` · Evaluation report files and error-mining script
 
 ### Added
 - `test.py` report files (#4). Standalone runs (`--task val|test|train`) now write three files

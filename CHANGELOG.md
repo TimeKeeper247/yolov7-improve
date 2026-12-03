@@ -59,7 +59,7 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
   - `export.py --grid --simplify` ONNX in onnxruntime vs PyTorch: largest difference of the decoded outputs below 1e-3. NMS gives identical detections on validation images.
 - Checkpoints saved by this fork (torch 2.5.1) load in tensorrtx's `gen_wts.py` under torch 1.8 / Python 3.6 and torch 2.8 / Python 3.10, and build TensorRT 7.1 and 10.3 engines.
 
-## 2026-12-03 · `pending` · Exclusive warmup keys: warmup_epochs, warmup_steps, warmup_ratio
+## 2026-12-03 · `177f795` · Exclusive warmup keys: warmup_epochs, warmup_steps, warmup_ratio
 
 ### Added
 - hyp keys `warmup_steps` and `warmup_ratio`, alternatives to `warmup_epochs` for setting the warmup length. `warmup_steps` is a number of batch iterations (dataloader batches, the `ni` counter), not optimizer steps: with nominal-batch accumulation one optimizer step can span several batches. `warmup_ratio` is a fraction (0 to 1) of all batches, `round(warmup_ratio * epochs * nb)` with `epochs` the total planned epochs. Both are checked by `check_warmup` / `warmup_iterations` in `utils/general.py`.

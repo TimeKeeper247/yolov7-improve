@@ -28,7 +28,8 @@ from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
-    check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size
+    check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size, check_warmup, \
+    warmup_iterations
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossOTA, cls_pos_weight
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
@@ -301,7 +302,10 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Start training
     t0 = time.time()
-    nw = round(hyp['warmup_epochs'] * nb)  # number of warmup iterations (fork: no 1k-iteration floor)
+    nw = warmup_iterations(hyp, nb, epochs)  # number of warmup iterations
+    if rank in [-1, 0]:
+        wk = check_warmup(hyp)
+        logger.info(f"warmup: {nw} iterations ({wk}={hyp[wk]})")
     # nw = min(nw, (epochs - start_epoch) / 2 * nb)  # limit warmup to < 1/2 of training
     maps = np.zeros(nc)  # mAP per class
     results = (0, 0, 0, 0, 0, 0, 0)  # P, R, mAP@.5, mAP@.5-.95, val_loss(box, obj, cls)
@@ -616,6 +620,7 @@ if __name__ == '__main__':
     # Hyperparameters
     with open(opt.hyp) as f:
         hyp = yaml.load(f, Loader=yaml.SafeLoader)  # load hyps
+    check_warmup(hyp)  # fail before any data loading
 
     # Train
     logger.info(opt)
@@ -670,6 +675,9 @@ if __name__ == '__main__':
         
         with open(opt.hyp, errors='ignore') as f:
             hyp = yaml.safe_load(f)  # load hyps dict
+            if 'warmup_steps' in hyp or 'warmup_ratio' in hyp:
+                raise ValueError('--evolve mutates warmup_epochs by position and supports only warmup_epochs; '
+                                 'remove warmup_steps and warmup_ratio from the hyp file')
             if 'anchors' not in hyp:  # anchors commented in hyp.yaml
                 hyp['anchors'] = 3
                 

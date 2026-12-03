@@ -186,6 +186,71 @@ def check_file(file):
         return files[0]  # return file
 
 
+WARMUP_KEYS = ("warmup_epochs", "warmup_steps", "warmup_ratio")
+
+
+def check_warmup(hyp):
+    """Validates the warmup-length keys of a hyp dict.
+
+    Exactly one of `WARMUP_KEYS` must be set. A key counts as set when it is present and not None.
+
+    Args:
+        hyp: Hyperparameter dict loaded from a hyp yaml file.
+
+    Returns:
+        The name of the key that sets the warmup length.
+
+    Raises:
+        ValueError: If the number of set keys is not exactly 1, or the chosen value is < 0, or
+            `warmup_steps` is not a whole number, or `warmup_ratio` is > 1.
+        TypeError: If the chosen value is not an int or float (a bool is not accepted).
+    """
+    set_keys = [k for k in WARMUP_KEYS if hyp.get(k) is not None]
+    if len(set_keys) != 1:
+        raise ValueError(
+            f"hyp must set exactly one of {', '.join(WARMUP_KEYS)} "
+            f"(omit the others or set them to null); set: {set_keys or 'none'}"
+        )
+    key = set_keys[0]
+    value = hyp[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"invalid {key}={value!r} (want a number)")
+    if not value >= 0:
+        raise ValueError(f"invalid {key}={value!r} (want >= 0)")
+    if key == "warmup_steps" and not float(value).is_integer():
+        raise ValueError(f"invalid {key}={value!r} (want a whole number of batch iterations)")
+    if key == "warmup_ratio" and value > 1:
+        raise ValueError(f"invalid {key}={value!r} (want a fraction of all batches, <= 1)")
+    return key
+
+
+def warmup_iterations(hyp, nb, epochs):
+    """Returns the warmup length in batch iterations.
+
+    Args:
+        hyp: Hyperparameter dict that sets exactly one of `WARMUP_KEYS` (see `check_warmup`).
+        nb: Number of batches per epoch.
+        epochs: Total planned number of epochs, not the number remaining after a resume.
+
+    Returns:
+        The number of warmup batch iterations. The key sets it as follows:
+        - `warmup_epochs`: epochs, fractions allowed. Rounded `warmup_epochs * nb`.
+        - `warmup_steps`: batch iterations, that is dataloader batches counted by the `ni`
+          counter. This is not optimizer steps: with nominal-batch accumulation one optimizer
+          step can span several batches.
+        - `warmup_ratio`: fraction of all batches. Rounded `warmup_ratio * epochs * nb`.
+
+    Raises:
+        ValueError: If the warmup keys are invalid (see `check_warmup`).
+    """
+    key = check_warmup(hyp)
+    if key == "warmup_epochs":
+        return round(hyp["warmup_epochs"] * nb)
+    if key == "warmup_steps":
+        return int(hyp["warmup_steps"])
+    return round(hyp["warmup_ratio"] * epochs * nb)
+
+
 def check_dataset(dict):
     # Download dataset if not found locally
     val, s = dict.get("val"), dict.get("download")

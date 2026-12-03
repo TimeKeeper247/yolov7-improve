@@ -26,8 +26,9 @@ recorded in the [changelog](CHANGELOG.md), not here.
 | Wise-IoU box loss | [Wise-IoU](https://arxiv.org/abs/2301.10051) v1/v2/v3 replaces CIoU. v3's dynamic non-monotonic focusing down-weights low-quality (outlier) boxes and ordinary high-quality ones, so training focuses on average-quality boxes. Applies to OTA, non-OTA and P6 aux losses. | hyp keys `wiou: 0\|1\|2\|3` (0 = CIoU), `wiou_t: 0.3` (running-mean horizon, fraction of epochs) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
 | NWD box loss | [Normalized Gaussian Wasserstein Distance](https://arxiv.org/abs/2110.13389) is blended with the IoU-based box loss and the objectness target. It gives smooth gradients for small or non-overlapping boxes, where IoU gives none. | hyp keys `nwd_weight: <0-1>` (e.g. `0.15` in `data/hyp.scratch.tiny.yaml`), `nwd_c: <px>` (0 = dataset mean object size) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
 | NWD label assignment | NWD is blended into the OTA assignment cost so small objects get better-ranked positives. | hyp key `nwd_assign: <0-1>` (0 = off) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
-| Epoch-based warmup | Warmup lasts exactly `warmup_epochs` passes over the data. Upstream forces at least 1000 iterations, which on small datasets stretches warmup over many epochs. | hyp key `warmup_epochs` (unchanged; fractions ok, 0 disables) | [2026-12-02 · Warmup length](CHANGELOG.md) |
+| Explicit warmup length | Warmup is set by exactly one of `warmup_epochs` (passes over the data), `warmup_steps` (batch iterations) or `warmup_ratio` (fraction of all batches). There is no hidden 1000-iteration floor, as upstream has, which on small datasets stretches warmup over many epochs. Conflicting or missing keys fail at startup. | hyp keys `warmup_epochs: 3.0` (fractions ok, 0 disables), `warmup_steps: <n>`, `warmup_ratio: <0-1>`: set exactly one | [2026-12-03 · Exclusive warmup keys](CHANGELOG.md) |
 | Evaluation report files | `test.py` writes `per_class.csv`, `size_recall.csv` (recall per class × object-size bucket at network-input scale) and `confusion_pairs.csv` (which classes get confused with which, plus misses and false positives). | automatic on standalone `test.py` runs; `--report-conf 0.25` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
+| Re-parameterization script | `reparameterize.py` converts a P5 training checkpoint (IDetect head) into its deploy model (Detect head) for export and TensorRT builders, and checks that both give the same output at each requested input size, square or rectangular. The notebook covers only yolov7 and yolov7x among the P5 models; the script also covers yolov7-tiny. | `uv run python reparameterize.py --weights best.pt --img-size 736 1280` → `best_reparam.pt` | [2026-12-03 · Re-parameterization script](CHANGELOG.md) |
 | Error mining | `mine_errors.py` writes context crops and a CSV of every class confusion, miss and false positive, highest confidence first, ready for label review. | `uv run python mine_errors.py --weights best.pt --data data.yaml --img-size 640` → `runs/mine/<name>/` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
 
 ## Setup
@@ -202,6 +203,17 @@ results.print()
 </div>
 
 ## Export
+
+Export deploy models, not training checkpoints. A P5 training checkpoint (`cfg/training`, IDetect head) is re-parameterized first: the head's implicit layers are folded into its output convolutions and the head becomes a plain Detect, as in `cfg/deploy`.
+
+```shell
+uv run python reparameterize.py --weights runs/train/exp/weights/best.pt --img-size 640 640 --img-size 736 1280
+# -> runs/train/exp/weights/best_reparam.pt; prints max |training - deploy| per size, aborts above --tol
+```
+
+The deploy cfg is found from the checkpoint (`cfg/deploy/<same name>.yaml`); pass `--cfg` to override it. P6 models (IAuxDetect head) use the [re-parameterization notebook](tools/reparameterization.ipynb).
+
+**Rectangular input.** The model, `reparameterize.py` and `export.py` work at any `--img-size H W` whose sides are multiples of the largest stride (32 for P5, 64 for P6). The detection grids are built from each feature map's own height and width. An exported model has a fixed input size unless it was exported with `--dynamic`, so export at the size you deploy, height first. Letterbox images to that (H, W) at inference time.
 
 `export.py` writes TorchScript (`.torchscript.pt`), TorchScript-Lite (`.torchscript.ptl`), ONNX
 (`.onnx`) and CoreML (`.mlmodel`) files next to the weights file.

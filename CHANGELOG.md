@@ -47,7 +47,29 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-02 · `pending` · Warmup length follows `warmup_epochs` only
+## 2026-12-03 · `pending` · Re-parameterization script; rectangular export verified
+
+### Added
+- `reparameterize.py`: converts a P5 training checkpoint (yolov7-tiny, yolov7, yolov7x; IDetect head) into its `cfg/deploy` model, with the ImplicitA/ImplicitM layers folded into the output convolutions. It reads `ema` if present, else `model`, and saves `{'model': FP16 deploy model, 'optimizer': None, 'training_results': None, 'epoch': -1}` as `<stem>_reparam.pt`. Before saving, it compares training and deploy outputs at every `--img-size H W` and aborts if they differ by more than `--tol` (default 0.01). For yolov7-tiny the result is bit-identical to the upstream notebook's folding method. The notebook (`tools/reparameterization.ipynb`) has no yolov7-tiny section.
+- README *Export* section: re-parameterize before export, and how to use rectangular input sizes.
+
+### Verified (no code change needed)
+- Rectangular input (#9) works end to end for yolov7-tiny at 736×1280 and 576×960, as well as square 640 and 1280:
+  - Training model vs re-parameterized model: largest output difference below 5e-4.
+  - `export.py --grid --simplify` ONNX in onnxruntime vs PyTorch: largest difference of the decoded outputs below 1e-3. NMS gives identical detections on validation images.
+- Checkpoints saved by this fork (torch 2.5.1) load in tensorrtx's `gen_wts.py` under torch 1.8 / Python 3.6 and torch 2.8 / Python 3.10, and build TensorRT 7.1 and 10.3 engines.
+
+## 2026-12-03 · `pending` · Exclusive warmup keys: warmup_epochs, warmup_steps, warmup_ratio
+
+### Added
+- hyp keys `warmup_steps` and `warmup_ratio`, alternatives to `warmup_epochs` for setting the warmup length. `warmup_steps` is a number of batch iterations (dataloader batches, the `ni` counter), not optimizer steps: with nominal-batch accumulation one optimizer step can span several batches. `warmup_ratio` is a fraction (0 to 1) of all batches, `round(warmup_ratio * epochs * nb)` with `epochs` the total planned epochs. Both are checked by `check_warmup` / `warmup_iterations` in `utils/general.py`.
+- `train.py` / `train_aux.py` log `warmup: N iterations (key=value)` once at start.
+- `--evolve` supports only `warmup_epochs` (it mutates that key by position): a hyp file that contains `warmup_steps` or `warmup_ratio`, even as null, is rejected with a `ValueError`.
+
+### Changed
+- Exactly one of `warmup_epochs`, `warmup_steps`, `warmup_ratio` must be set (a key set to null counts as unset). Otherwise training stops at startup with a `ValueError`, before any data is loaded. Existing hyp files keep `warmup_epochs: 3.0` and behave identically.
+
+## 2026-12-02 · `3b64f92` · Warmup length follows `warmup_epochs` only
 
 ### Changed
 - `train.py` / `train_aux.py`: warmup iterations are now `round(warmup_epochs * nb)`. Upstream used

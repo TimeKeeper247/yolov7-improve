@@ -23,9 +23,9 @@ recorded in the [changelog](CHANGELOG.md), not here.
 | Right-angle rotation augmentation | Random 90/180/270° rotation of training images. Unlike `degrees`, boxes stay tight because axis-aligned boxes map exactly onto axis-aligned boxes. Combined with `fliplr` it covers all 8 orientations. | hyp key `rot90: <probability>` (e.g. `0.75` in `data/hyp.scratch.tiny.yaml`) | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
 | Explicit scale range | `scale` accepts `[gain_min, gain_max]` as well as upstream's scalar `s` (→ `1-s … 1.1+s`). | hyp key `scale: [0.75, 1.5]` | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
 | Class-balanced cls loss | Per-class BCE `pos_weight = cls_pw * (n_max / n_c) ** power`, from training-label class counts, against strong class imbalance. Rare classes are upweighted and the most frequent class is left unchanged. Applies to every loss (OTA, non-OTA, P6 aux). | hyp key `cls_balance: <power>`: `0` off (default), `0.5` sqrt-damped, `1.0` full inverse frequency | [2026-12-01 · Class-balanced classification loss](CHANGELOG.md) |
-| Wise-IoU box loss | [Wise-IoU](https://arxiv.org/abs/2301.10051) v1/v2/v3 replaces CIoU. v3's dynamic non-monotonic focusing down-weights low-quality (outlier) boxes and ordinary high-quality ones, so training focuses on average-quality boxes. Applies to OTA, non-OTA and P6 aux losses. | hyp keys `wiou: 0\|1\|2\|3` (0 = CIoU), `wiou_t: 0.3` (running-mean horizon, fraction of epochs) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
-| NWD box loss | [Normalized Gaussian Wasserstein Distance](https://arxiv.org/abs/2110.13389) is blended with the IoU-based box loss and the objectness target. It gives smooth gradients for small or non-overlapping boxes, where IoU gives none. | hyp keys `nwd_weight: <0-1>` (e.g. `0.15` in `data/hyp.scratch.tiny.yaml`), `nwd_c: <px>` (0 = dataset mean object size) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
-| NWD label assignment | NWD is blended into the OTA assignment cost so small objects get better-ranked positives. | hyp key `nwd_assign: <0-1>` (0 = off) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
+| Selectable box loss | Choose the box regression loss from the hyp file: CIoU (upstream), IoU, GIoU, DIoU, EIoU, SIoU or [Wise-IoU](https://arxiv.org/abs/2301.10051) v1/v2/v3, optionally with the Alpha-IoU power or Focal-EIoU weighting. Applies to OTA, non-OTA and P6 aux losses. | hyp keys `box_iou: ciou` (default), `iou_alpha: 1.0` (off), `iou_focal: 0.0` (off), `wiou_t: 0.3`. See [Box loss options](#box-loss-options). | [2026-12-04 · Selectable box loss](CHANGELOG.md) |
+| NWD box loss | [Normalized Gaussian Wasserstein Distance](https://arxiv.org/abs/2110.13389) is blended with the IoU-based box loss and the objectness target. It gives smooth gradients for small or non-overlapping boxes, where IoU gives none. | hyp keys `nwd_weight: <0-1>` (0 = off, the default), `nwd_c: <px>` (0 = dataset mean object size). See [Box loss options](#box-loss-options). | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
+| NWD label assignment | NWD is blended into the OTA assignment cost so small objects get better-ranked positives. | hyp key `nwd_assign: <0-1>` (0 = off, the default) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
 | Explicit warmup length | Warmup is set by exactly one of `warmup_epochs` (passes over the data), `warmup_steps` (batch iterations) or `warmup_ratio` (fraction of all batches). There is no hidden 1000-iteration floor, as upstream has, which on small datasets stretches warmup over many epochs. Conflicting or missing keys fail at startup. | hyp keys `warmup_epochs: 3.0` (fractions ok, 0 disables), `warmup_steps: <n>`, `warmup_ratio: <0-1>`: set exactly one | [2026-12-03 · Exclusive warmup keys](CHANGELOG.md) |
 | Evaluation report files | `test.py` writes `per_class.csv`, `size_recall.csv` (recall per class × object-size bucket at network-input scale) and `confusion_pairs.csv` (which classes get confused with which, plus misses and false positives). | automatic on standalone `test.py` runs; `--report-conf 0.25` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
 | Re-parameterization script | `reparameterize.py` converts a P5 training checkpoint (IDetect head) into its deploy model (Detect head) for export and TensorRT builders, and checks that both give the same output at each requested input size, square or rectangular. The notebook covers only yolov7 and yolov7x among the P5 models; the script also covers yolov7-tiny. | `uv run python reparameterize.py --weights best.pt --img-size 736 1280` → `best_reparam.pt` | [2026-12-03 · Re-parameterization script](CHANGELOG.md) |
@@ -148,6 +148,61 @@ Useful flags:
 
 Hyperparameter files are `data/hyp.scratch.{p5,p6,tiny,custom}.yaml`. Setting `loss_ota: 0`
 switches from the OTA loss to the faster plain YOLOv5-style `ComputeLoss`.
+
+### Box loss options
+
+The box regression loss is chosen in the hyp file and applies to every training loss: OTA, plain `ComputeLoss` (`loss_ota: 0`) and the P6 auxiliary-head loss. Every shipped hyp file uses upstream's CIoU, and with these values training is bit-identical to upstream:
+
+```yaml
+box_iou: ciou     # base loss: ciou, iou, giou, diou, eiou, siou, wiou1, wiou2, wiou3
+wiou_t: 0.3       # wiou2/wiou3 only: running-mean horizon, fraction of all epochs
+iou_alpha: 1.0    # Alpha-IoU power, > 0; 1 = off
+iou_focal: 0.0    # Focal-EIoU weight exponent, >= 0; 0 = off
+nwd_weight: 0.0   # NWD share of the box loss and objectness target, 0-1; 0 = off
+nwd_assign: 0.0   # NWD share of the OTA assignment cost, 0-1; 0 = off
+nwd_c: 0.0        # NWD constant C in pixels; 0 = mean object size of the training labels
+```
+
+- `box_iou` also accepts the index of the name in that list (0–8), which is the form `--evolve` uses.
+- `iou_alpha` and `iou_focal` work with `ciou`, `iou`, `giou`, `diou`, `eiou` and `siou`, and with each other. Combining them with a Wise-IoU variant stops training at startup.
+- The NWD keys combine with every `box_iou` choice.
+- The objectness target is the chosen loss's similarity value (before the alpha power), clamped at 0, as upstream does with CIoU. Wise-IoU uses plain IoU. NWD blends its share into the target.
+- A hyp file with the old `wiou` key stops at startup with the `box_iou` value to use instead.
+
+In the table, IoU is intersection over union, ρ is the distance between the box centres, c is the diagonal of the smallest box enclosing both, and `w`, `h` are the box width and height.
+
+| Option | Loss | Benefits | Drawbacks |
+| :-- | :-- | :-- | :-- |
+| `iou` ([UnitBox](https://arxiv.org/abs/1608.01471)) | `1 - IoU`. The paper uses `-ln(IoU)`. | Scale-invariant, and it optimises exactly what evaluation measures. The simplest option. | Zero gradient when the boxes don't overlap, so a prediction that misses its target gets no signal. On tiny boxes, a shift of one or two pixels changes IoU sharply, so the loss is noisy. |
+| `giou` ([GIoU](https://arxiv.org/abs/1902.09630)) | `1 - IoU + (area of the enclosing box not covered by either box) / (enclosing box area)`. | Gives a gradient for boxes that don't overlap. The paper reports YOLOv3 on VOC07 rising from 0.461 to 0.477 AP. | When one box contains the other, the extra term is zero and it falls back to plain IoU. It tends to grow the prediction until it overlaps the target and only then shrink it, so it converges slowly ([DIoU paper](https://arxiv.org/abs/1911.08287)). |
+| `diou` ([DIoU](https://arxiv.org/abs/1911.08287)) | `1 - IoU + ρ² / c²`. | Pulls the centres together directly, so it converges faster than GIoU, including for nested boxes. | Ignores shape: boxes with the same centre and IoU but different aspect ratios get the same loss. |
+| `ciou` (default, [CIoU](https://arxiv.org/abs/1911.08287)) | DIoU `+ α·v`. `v` measures the difference in aspect ratio, and `α = v / ((1 - IoU) + v)` gives overlap priority. | Covers overlap, centre distance and aspect ratio. The upstream default. The paper reports YOLOv3 on VOC07 rising from 46.57 (plain IoU) to 49.21 AP. Best mAP@.5:.95 in the benchmark below. | `v` is zero for any box with the right aspect ratio, whatever its size. The width and height gradients of `v` have opposite signs, so `v` alone can never grow or shrink both together ([EIoU paper](https://arxiv.org/abs/2101.08158)). |
+| `eiou` ([EIoU](https://arxiv.org/abs/2101.08158)) | `1 - IoU + ρ² / c² + (w - w_gt)² / C_w² + (h - h_gt)² / C_h²`, with `C_w`, `C_h` the enclosing box's width and height. | Penalises the width and height errors directly, which fixes both CIoU problems. The paper reports faster convergence and higher COCO AP than CIoU. | Larger gradients than CIoU: the authors had to change their learning-rate schedule, and the `box` gain may need retuning. Untested in this fork's benchmark. |
+| `siou` ([SIoU](https://arxiv.org/abs/2205.12740)) | `1 - IoU + (Δ + Ω) / 2`. An angle cost steers the centre offset towards the nearest axis. The distance cost Δ is scaled by that angle, and the shape cost Ω penalises relative width and height errors with exponent θ = 4. | Moving along one axis at a time reduces the degrees of freedom, so the paper claims faster convergence and +2.4% mAP@.5:.95 (+3.6% mAP@.5) on COCO. | Single-author preprint. The loss weights and θ were tuned for each dataset by a genetic algorithm (paper range 2–6), but θ is fixed at 4 here. Each distance term saturates at 1, so very distant boxes get a weaker pull. More operations, and more numerically delicate. Untested in this fork's benchmark. |
+| `iou_alpha: α` ([Alpha-IoU](https://arxiv.org/abs/2110.13675)) | Raises IoU and the chosen loss's penalty to the power α: `1 - IoU^α + penalty^α`. The paper recommends α = 3 (2–3). | With α > 1, boxes that already overlap well get more loss and gradient, which improves AP at strict IoU thresholds (AP75–AP95). The paper reports larger gains on small datasets and with noisy box labels. | Weaker gradients for poorly overlapping boxes, so early training can be slower. That matters most with a short warmup. It can lower mAP@.5 slightly, and a very large α (the paper tested up to 10) does worse than the baseline. Untested in this fork's benchmark. |
+| `iou_focal: γ` ([Focal-EIoU](https://arxiv.org/abs/2101.08158)) | Weights each box's loss by `IoU^γ` (detached) and divides by the sum of the weights in the batch (paper Eq. 11). The paper uses γ = 0.5 with `eiou`. | Poorly matched boxes produce large gradients that can dominate. Focal weighting moves the emphasis to well-matched boxes, giving tighter boxes. | The weighting is monotonic: the worst boxes always get the least weight, even early in training when most boxes are poor. OTA assignment already favours good matches, so the gain may be smaller here. Untested in this fork's benchmark. |
+| `wiou1` ([Wise-IoU](https://arxiv.org/abs/2301.10051)) | `R · (1 - IoU)`, with `R = exp(ρ² / (W_g² + H_g²))`. The enclosing-box size `W_g`, `H_g` is detached, so it doesn't fight convergence. | A stronger pull for predictions far from their target. Stateless, with no extra settings. | No focusing. R also amplifies the loss of low-quality and mislabelled boxes. |
+| `wiou2` | v1 times `((1 - IoU) / running mean of (1 - IoU)) ** 0.5`. | Monotonic focusing on hard boxes. Normalising by the running mean keeps the gradient scale stable as training improves. | Stateful: depends on the running mean, whose horizon is `wiou_t`. Mislabelled boxes are the hardest of all, so they get the most weight. |
+| `wiou3` | v1 times a non-monotonic weight of the outlier degree β (the box's `1 - IoU` over the running mean): `β / (δ · α_w^(β - δ))` with α_w = 1.9, δ = 3. | Boxes of average quality get the most weight, while very good and very bad (probably mislabelled) boxes get less, so it suits noisy labels. The paper reports YOLOv7-w6 AP75 rising from 53.03 to 54.50 on a 20-class COCO subset. | Stateful like v2, and sensitive to `wiou_t` and the schedule length. Scored 0.004 mAP@.5:.95 below CIoU in the benchmark below. |
+| `nwd_weight` ([NWD](https://arxiv.org/abs/2110.13389)) | Treats each box as a 2D Gaussian and blends `1 - exp(-W₂ / C)` into the box loss and the objectness target, where W₂ is the Wasserstein distance between the two Gaussians. `C` is in pixels. | Smooth and non-zero even when boxes don't overlap, and much less sensitive to pixel offsets on tiny boxes. The paper reports +6.7 AP for Faster R-CNN on a tiny-object dataset (mean object size 12.8 px). In the benchmark below it raised recall of 16–32 px objects from 0.177 to 0.196. | Less sensitive to exact localisation, so boxes are slightly looser and mAP@.5:.95 can drop a little. The result depends on `C`. |
+| `nwd_assign` (NWD) | Blends NWD into the IoU part of the OTA cost that ranks candidate predictions for each target. The number of positives per target (dynamic k) stays IoU-based. | Small objects get better-ranked positive samples. The paper counts 1.05 positives per ground-truth box with NWD against 0.72 with IoU. In the benchmark it added a little recall on top of NWD in the loss. | OTA losses only (no effect with `loss_ota: 0`). Same localisation trade-off as NWD in the loss. |
+
+**Benchmark ([#19](https://github.com/TimeKeeper247/yolov7-improve/issues/19)).** yolov7-tiny was fine-tuned from the COCO weights for 15 epochs at 640, on a multi-class dataset made mostly of small objects. Each variant was trained twice, and the two CIoU runs differed by 0.0007 mAP@.5:.95. GIoU, DIoU, EIoU, SIoU, Alpha-IoU and Focal weighting were not part of this benchmark.
+
+| Variant | mAP@.5:.95 (mean of 2) | Recall at conf 0.25, objects 16–32 px | Recall at conf 0.25, all sizes |
+| :-- | :-- | :-- | :-- |
+| `ciou` | **0.190** | 0.177 | 0.397 |
+| `wiou3` | 0.186 | 0.179 | 0.399 |
+| `wiou3` + `nwd_weight: 0.15` | 0.187 | **0.196** | 0.408 |
+| `wiou3` + `nwd_weight: 0.15` + `nwd_assign: 0.15` | 0.187 | 0.195 | **0.413** |
+
+Which to try:
+- **Default:** start with `ciou`.
+- **Small objects at a fixed confidence threshold:** try `nwd_weight: 0.15` and `nwd_assign: 0.15`.
+- **Strict localisation (AP75 and above):** try `iou_alpha: 3`, or `box_iou: eiou` with `iou_focal: 0.5`.
+- **Noisy box labels:** try `wiou3`.
+
+These were short fine-tunes, so the ranking can differ in long or from-scratch training.
 
 ## Evaluation
 

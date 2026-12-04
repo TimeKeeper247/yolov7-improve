@@ -251,6 +251,86 @@ def warmup_iterations(hyp, nb, epochs):
     return round(hyp["warmup_ratio"] * epochs * nb)
 
 
+BOX_IOU_NAMES = ("ciou", "iou", "giou", "diou", "eiou", "siou", "wiou1", "wiou2", "wiou3")
+WIOU_FIRST_INDEX = 6  # index of "wiou1" in BOX_IOU_NAMES
+
+
+def parse_box_iou(value):
+    """Converts a `box_iou` hyp value to its index in `BOX_IOU_NAMES`.
+
+    Args:
+        value: A name from `BOX_IOU_NAMES` (case-insensitive) or its index. An integral float
+            such as 4.0 counts as an index, because `--evolve` stores every hyp value as a float.
+
+    Returns:
+        The index.
+
+    Raises:
+        ValueError: If the name is unknown or the index is out of range or not integral.
+        TypeError: If the value is a bool or not a str, int or float.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise TypeError(f"invalid box_iou={value!r} (want a name or an index)")
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if name not in BOX_IOU_NAMES:
+            raise ValueError(f"invalid box_iou={value!r} (want one of {', '.join(BOX_IOU_NAMES)})")
+        return BOX_IOU_NAMES.index(name)
+    if not float(value).is_integer() or not 0 <= value < len(BOX_IOU_NAMES):
+        raise ValueError(
+            f"invalid box_iou={value!r} (want an integer index 0-{len(BOX_IOU_NAMES) - 1})"
+        )
+    return int(value)
+
+
+def _hyp_number(hyp, key, default):
+    value = hyp.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"invalid {key}={value!r} (want a number)")
+    return value
+
+
+def check_box_loss(hyp):
+    """Validates the box-loss keys `box_iou`, `iou_alpha` and `iou_focal` of a hyp dict.
+
+    A missing or None key counts as its default: `box_iou` ciou, `iou_alpha` 1 (off) and
+    `iou_focal` 0 (off). `iou_alpha` must be > 0 and `iou_focal` >= 0. The Wise-IoU variants
+    do not support `iou_alpha` != 1 or `iou_focal` != 0.
+
+    Args:
+        hyp: Hyperparameter dict loaded from a hyp yaml file.
+
+    Returns:
+        The index of the box loss in `BOX_IOU_NAMES`.
+
+    Raises:
+        ValueError: If the legacy key `wiou` is present, or any value is out of range, or a
+            Wise-IoU variant is combined with `iou_alpha` / `iou_focal`.
+        TypeError: If a value has the wrong type (a bool is not accepted).
+    """
+    if "wiou" in hyp:
+        raise ValueError(
+            "hyp key 'wiou' was replaced by 'box_iou' (wiou: 3 -> box_iou: wiou3, "
+            "wiou: 0 -> box_iou: ciou)"
+        )
+    name = hyp.get("box_iou")
+    index = parse_box_iou(0 if name is None else name)
+    alpha = _hyp_number(hyp, "iou_alpha", 1.0)
+    focal = _hyp_number(hyp, "iou_focal", 0.0)
+    if not alpha > 0:
+        raise ValueError(f"invalid iou_alpha={alpha!r} (want > 0; 1 = off)")
+    if not focal >= 0:
+        raise ValueError(f"invalid iou_focal={focal!r} (want >= 0; 0 = off)")
+    if index >= WIOU_FIRST_INDEX and (alpha != 1 or focal != 0):
+        raise ValueError(
+            f"box_iou={BOX_IOU_NAMES[index]} does not support iou_alpha={alpha!r} / "
+            f"iou_focal={focal!r} (want iou_alpha 1 and iou_focal 0)"
+        )
+    return index
+
+
 def check_dataset(dict):
     # Download dataset if not found locally
     val, s = dict.get("val"), dict.get("download")
@@ -636,8 +716,8 @@ def bbox_iou(
                     ciou_alpha = v / (v - iou + (1 + eps))
                 out = iou - (rho2 / c2 + _alpha_pow(v * ciou_alpha, alpha, eps))  # CIoU
             elif EIoU:
-                rho_w2 = ((b2_x2 - b2_x1) - (b1_x2 - b1_x1)) ** 2
-                rho_h2 = ((b2_y2 - b2_y1) - (b1_y2 - b1_y1)) ** 2
+                rho_w2 = _alpha_pow(((b2_x2 - b2_x1) - (b1_x2 - b1_x1)) ** 2, alpha, eps)
+                rho_h2 = _alpha_pow(((b2_y2 - b2_y1) - (b1_y2 - b1_y1)) ** 2, alpha, eps)
                 cw2 = torch.pow(cw**2 + eps, alpha)
                 ch2 = torch.pow(ch**2 + eps, alpha)
                 out = iou - (rho2 / c2 + rho_w2 / cw2 + rho_h2 / ch2)  # EIoU

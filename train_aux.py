@@ -29,7 +29,7 @@ from utils.datasets import create_dataloader
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size, check_warmup, \
-    warmup_iterations
+    check_box_loss, parse_box_iou, BOX_IOU_NAMES, WIOU_FIRST_INDEX, warmup_iterations
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossAuxOTA, cls_pos_weight
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
@@ -294,10 +294,13 @@ def train(hyp, opt, device, tb_writer=None):
     if rank in [-1, 0] and hyp.get('cls_balance', 0.0) > 0:
         logger.info(f"cls_balance={hyp['cls_balance']}: class pos_weight "
                     f"{[round(x, 3) for x in cls_pos_weight(model, hyp, device).tolist()]}")
-    if rank in [-1, 0] and (hyp.get('wiou', 0) or hyp.get('nwd_weight', 0.0) > 0 or hyp.get('nwd_assign', 0.0) > 0):
-        logger.info(f"Box loss: WIoU v{int(hyp.get('wiou', 0))} (momentum {hyp['wiou_momentum']:.2e}), "
-                    f"NWD weight {hyp.get('nwd_weight', 0.0)} assign {hyp.get('nwd_assign', 0.0)} "
-                    f"C={hyp.get('nwd_c') or 12.8:.1f}px")
+    box_index = parse_box_iou(hyp.get('box_iou') or 0)
+    if rank in [-1, 0] and (box_index or hyp.get('iou_alpha', 1.0) != 1 or hyp.get('iou_focal', 0.0) > 0
+                            or hyp.get('nwd_weight', 0.0) > 0 or hyp.get('nwd_assign', 0.0) > 0):
+        wiou_info = f" (WIoU momentum {hyp['wiou_momentum']:.2e})" if box_index >= WIOU_FIRST_INDEX else ''
+        logger.info(f"Box loss: {BOX_IOU_NAMES[box_index]}{wiou_info} alpha {hyp.get('iou_alpha', 1.0)} "
+                    f"focal {hyp.get('iou_focal', 0.0)}, NWD weight {hyp.get('nwd_weight', 0.0)} "
+                    f"assign {hyp.get('nwd_assign', 0.0)} C={hyp.get('nwd_c') or 12.8:.1f}px")
     model.names = names
 
     # Start training
@@ -617,6 +620,7 @@ if __name__ == '__main__':
     with open(opt.hyp) as f:
         hyp = yaml.load(f, Loader=yaml.SafeLoader)  # load hyps
     check_warmup(hyp)  # fail before any data loading
+    hyp['box_iou'] = check_box_loss(hyp)  # name -> index, so --evolve can treat it as a number
 
     # Train
     logger.info(opt)
@@ -645,8 +649,10 @@ if __name__ == '__main__':
                 'obj': (1, 0.2, 4.0),  # obj loss gain (scale with pixels)
                 'obj_pw': (1, 0.5, 2.0),  # obj BCELoss positive_weight
                 'iou_t': (0, 0.1, 0.7),  # IoU training threshold
-                'wiou': (0, 0, 3),  # box loss: 0=CIoU, 1/2/3=Wise-IoU v1/v2/v3
+                'box_iou': (0, 0, 8),  # box loss index: 0=CIoU, 1=IoU, 2=GIoU, 3=DIoU, 4=EIoU, 5=SIoU, 6/7/8=WIoU v1/v2/v3
                 'wiou_t': (1, 0.05, 1.0),  # WIoU running-mean horizon (fraction of epochs)
+                'iou_alpha': (0, 0.1, 10.0),  # Alpha-IoU power (1 = off)
+                'iou_focal': (0, 0.0, 2.0),  # Focal-EIoU style exponent gamma (0 = off)
                 'nwd_weight': (1, 0.0, 1.0),  # NWD share of box loss
                 'nwd_assign': (1, 0.0, 1.0),  # NWD share of OTA assignment cost
                 'nwd_c': (0, 0.0, 256.0),  # NWD constant C in pixels (0 = auto)

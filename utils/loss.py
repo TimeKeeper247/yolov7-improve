@@ -14,6 +14,9 @@ from utils.general import (
     box_ciou,
     box_nwd,
     xywh2xyxy,
+    BOX_IOU_NAMES,
+    WIOU_FIRST_INDEX,
+    parse_box_iou,
 )
 from utils.torch_utils import is_parallel
 
@@ -80,34 +83,74 @@ class WIoU:
         return loss, iou
 
 
-class BoxLoss:
-    """Box regression loss: CIoU (upstream) or Wise-IoU, optionally blended with NWD.
+_BBOX_IOU_FLAGS = {"ciou": "CIoU", "giou": "GIoU", "diou": "DIoU", "eiou": "EIoU", "siou": "SIoU"}
 
-    Hyperparameters read from `h`: `wiou` (0 = CIoU, 1/2/3 = Wise-IoU version), `wiou_momentum`,
-    `nwd_weight` (NWD share of the box loss and objectness target), `nwd_assign` (NWD share of the
-    OTA assignment cost) and `nwd_c` (NWD constant C in pixels). With the defaults it reproduces
-    upstream exactly.
+
+class BoxLoss:
+    """Box regression loss: an IoU variant or Wise-IoU, optionally blended with NWD.
+
+    Hyperparameters read from `h`:
+    - `box_iou`: loss name or index, see `utils.general.BOX_IOU_NAMES` (default ciou, which is
+      the upstream loss). A legacy `wiou: v` key maps to wiou1-3 when `box_iou` is missing.
+    - `iou_alpha`: Alpha-IoU power (arXiv:2110.13675), > 0, 1 = off. Not used by Wise-IoU.
+    - `iou_focal`: Focal-EIoU style exponent gamma (arXiv:2101.08158), >= 0, 0 = off. Weights the
+      loss of each box by IoU ** gamma and divides by the summed weights. Not used by Wise-IoU.
+    - `wiou_momentum`: running-mean momentum of Wise-IoU v2/v3.
+    - `nwd_weight` (NWD share of the box loss and objectness target), `nwd_assign` (NWD share of
+      the OTA assignment cost) and `nwd_c` (NWD constant C in pixels).
+    The objectness target is the variant's value without the alpha power.
+    With the defaults it reproduces upstream exactly.
     """
 
     def __init__(self, h):
         self.nwd_weight = h.get("nwd_weight", 0.0)
         self.nwd_assign = h.get("nwd_assign", 0.0)
         self.nwd_c = h.get("nwd_c") or 12.8
-        v = int(h.get("wiou", 0))
-        self.wiou = WIoU(v, momentum=h.get("wiou_momentum", 1 - 0.5 ** (1 / 7000))) if v else None
+        if h.get("box_iou") is None and h.get("wiou"):
+            index = WIOU_FIRST_INDEX - 1 + int(h["wiou"])  # legacy key
+        else:
+            index = parse_box_iou(0 if h.get("box_iou") is None else h["box_iou"])
+        self.alpha = h.get("iou_alpha", 1.0)
+        self.focal = h.get("iou_focal", 0.0)
+        self.wiou = None
+        self.flag = {}
+        if index >= WIOU_FIRST_INDEX:
+            version = index - WIOU_FIRST_INDEX + 1
+            momentum = h.get("wiou_momentum", 1 - 0.5 ** (1 / 7000))
+            self.wiou = WIoU(version, momentum=momentum)
+        elif BOX_IOU_NAMES[index] != "iou":
+            self.flag = {_BBOX_IOU_FLAGS[BOX_IOU_NAMES[index]]: True}
 
     def __call__(self, pbox, tbox, stride):
         """Returns (box loss term, q): q (n,) is the detached quality used as objectness target.
 
         pbox, tbox: (n, 4) xywh in grid units; stride converts them to pixels for NWD.
         """
-        if self.wiou is None:
-            iou = bbox_iou(pbox.T, tbox, x1y1x2y2=False, CIoU=True)  # iou(prediction, target)
-            lbox = (1.0 - iou).mean()  # iou loss
-        else:
+        if self.wiou is not None:
             loss, iou = self.wiou(pbox, tbox)
             lbox = loss.mean()
-        q = iou.detach().clamp(0)
+            q = iou.detach().clamp(0)
+        else:
+            out = bbox_iou(
+                pbox.T,
+                tbox,
+                x1y1x2y2=False,
+                **self.flag,
+                alpha=self.alpha,
+                Focal=self.focal > 0,
+                gamma=self.focal,
+            )  # iou(prediction, target)
+            if self.focal > 0:
+                iou, weight = out
+                fw = weight.detach()
+                lbox = (fw * (1.0 - iou)).sum() / fw.sum().clamp(min=1e-7)  # Focal-EIoU eq. 11
+            else:
+                iou = out
+                lbox = (1.0 - iou).mean()  # iou loss
+            if self.alpha != 1:
+                with torch.no_grad():
+                    iou = bbox_iou(pbox.T, tbox, x1y1x2y2=False, **self.flag)
+            q = iou.detach().clamp(0)
         w = self.nwd_weight
         if w > 0:
             nwd = bbox_nwd(pbox * stride, tbox * stride, self.nwd_c)  # C is in pixels

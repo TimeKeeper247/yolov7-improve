@@ -47,7 +47,23 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-03 · `pending` · Re-parameterization script; rectangular export verified
+## 2026-12-04 · `pending` · Selectable box loss; yolov7-tiny hyp back to CIoU (#19)
+
+### Added
+- hyp key `box_iou` chooses the box regression loss: `ciou` (default, upstream), `iou`, `giou`, `diou`, `eiou`, `siou`, `wiou1`, `wiou2` or `wiou3`. It also accepts the index of the name in that order (0–8), which `--evolve` uses. `check_box_loss` / `parse_box_iou` in `utils/general.py` validate it at startup, and `BoxLoss` in `utils/loss.py` applies it to every training loss (OTA, non-OTA, P6 aux).
+- hyp key `iou_alpha` (Alpha-IoU power, > 0, 1 = off) and `iou_focal` (Focal-EIoU weight exponent, >= 0, 0 = off), placed after `wiou_t` in every hyp file and in the `--evolve` meta dicts (not mutated). Focal weighting divides by the summed weights (Focal-EIoU paper Eq. 11). Neither combines with Wise-IoU: training stops at startup.
+- With `box_iou` other than `ciou`, the objectness target is that loss's similarity value without the alpha power, clamped at 0. Wise-IoU keeps plain IoU.
+- `train.py` / `train_aux.py` log one `Box loss: ...` line at startup when any box-loss key differs from upstream.
+- README *Box loss options*: how each option works, its benefits and drawbacks from the papers, and the #19 benchmark.
+
+### Changed
+- **The hyp key `wiou` is replaced by `box_iou`, in the same position.** A hyp file that still has `wiou` stops at startup. Replace `wiou: 0` with `box_iou: ciou`, and `wiou: 1|2|3` with `box_iou: wiou1|wiou2|wiou3`. `BoxLoss` still reads `wiou` from older checkpoints' hyp.
+- `data/hyp.scratch.tiny.yaml`: `box_iou: ciou` (was `wiou: 3`) and `nwd_weight: 0.0` (was `0.15`), so yolov7-tiny trains with upstream's CIoU again, like every other hyp file. In the #19 benchmark (yolov7-tiny fine-tuned for 15 epochs, two runs per variant), CIoU gave the best mAP@.5:.95: 0.190, against 0.186–0.187 for Wise-IoU v3 with or without NWD. NWD raised recall of 16–32 px objects at conf 0.25 from 0.177 to 0.196, so it remains an option for small-object recall. To keep the previous behaviour, set `box_iou: wiou3` and `nwd_weight: 0.15`. Runs trained with the old tiny defaults are not directly comparable with new ones.
+
+### Fixed
+- `bbox_iou` with `EIoU=True` and `alpha != 1` now raises the width and height error terms to the alpha power, as it already did for their denominators. Unchanged at alpha 1.
+
+## 2026-12-03 · `6e8cc26` · Re-parameterization script; rectangular export verified
 
 ### Added
 - `reparameterize.py`: converts a P5 training checkpoint (yolov7-tiny, yolov7, yolov7x; IDetect head) into its `cfg/deploy` model, with the ImplicitA/ImplicitM layers folded into the output convolutions. It reads `ema` if present, else `model`, and saves `{'model': FP16 deploy model, 'optimizer': None, 'training_results': None, 'epoch': -1}` as `<stem>_reparam.pt`. Before saving, it compares training and deploy outputs at every `--img-size H W` and aborts if they differ by more than `--tol` (default 0.01). For yolov7-tiny the result is bit-identical to the upstream notebook's folding method. The notebook (`tools/reparameterization.ipynb`) has no yolov7-tiny section.

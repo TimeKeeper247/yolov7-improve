@@ -12,8 +12,10 @@ cls_balance: 0.0  # per-class cls pos_weight (n_max/n_c)**power: 0=off, 0.5=sqrt
 obj: 0.7  # obj loss gain (scale with pixels)
 obj_pw: 1.0  # obj BCELoss positive_weight
 iou_t: 0.20  # IoU training threshold
-wiou: 0  # box loss: 0=CIoU (upstream), 1/2/3=Wise-IoU v1/v2/v3 (arXiv:2301.10051)
+box_iou: ciou  # box loss: ciou (upstream), iou, giou, diou, eiou, siou, wiou1, wiou2, wiou3 (names are case-insensitive; an index 0-8 in this order also works; wiou: arXiv:2301.10051)
 wiou_t: 0.3  # WIoU v2/v3 running-mean horizon as a fraction of total epochs (paper eq. 23: t=34 of 120)
+iou_alpha: 1.0  # Alpha-IoU power on the box loss (arXiv:2110.13675), > 0: 1=off; not used by wiou1-3
+iou_focal: 0.0  # Focal-EIoU style loss weight IoU**gamma (arXiv:2101.08158), >= 0: 0=off, paper uses 0.5 with eiou; not used by wiou1-3
 nwd_weight: 0.0  # NWD share of box loss and obj target (arXiv:2110.13389): 0=off, 1=NWD only
 nwd_assign: 0.0  # NWD share of the OTA label-assignment cost: 0=off
 nwd_c: 0.0  # NWD constant C in pixels (paper: dataset mean object size sqrt(wh)); 0=auto from dataset

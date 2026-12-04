@@ -15,8 +15,10 @@ from utils.general import (
     box_nwd,
     xywh2xyxy,
     BOX_IOU_NAMES,
+    CLS_LOSS_NAMES,
     WIOU_FIRST_INDEX,
     parse_box_iou,
+    parse_cls_loss,
 )
 from utils.torch_utils import is_parallel
 
@@ -164,6 +166,58 @@ class BoxLoss:
         if a == 0:
             return pair_wise_iou
         return (1 - a) * pair_wise_iou + a * box_nwd(txywh, pxywh, self.nwd_c)
+
+
+class ClsLoss:
+    """Classification loss on the assigned predictions: BCE (upstream), QFL or VFL.
+
+    Hyp keys: `cls_loss` (name or index, default bce), `cls_gamma` (QFL beta / VFL gamma,
+    default 2.0) and `vfl_alpha` (default 0.75).
+
+    The assigned class has target `cp` for bce and `cn + (cp - cn) * q` for qfl and vfl, where q
+    is the detached box quality from `BoxLoss` (so q itself without label smoothing). Other
+    classes have target `cn`.
+
+    QFL (GFL, arXiv:2006.04388 eq. 6): BCE(p, t) * |t - p| ** gamma.
+    VFL (VarifocalNet, arXiv:2008.13367 eq. 2): BCE(p, t) * t on the assigned class and
+    alpha * |p - t| ** gamma on the others.
+
+    Both keep the BCE pos_weight (cls_pw / cls_balance) and average over all n * nc elements like
+    the BCE. `fl_gamma` wraps only the bce criterion. With the default bce this is the upstream
+    code path exactly.
+    """
+
+    def __init__(self, h, bce, pos_weight, cp, cn):
+        self.kind = CLS_LOSS_NAMES[
+            parse_cls_loss(0 if h.get("cls_loss") is None else h["cls_loss"])
+        ]
+        self.bce, self.pos_weight, self.cp, self.cn = bce, pos_weight, cp, cn
+        self.gamma = h.get("cls_gamma", 2.0)
+        self.alpha = h.get("vfl_alpha", 0.75)
+
+    def __call__(self, ps, tcls, q):
+        """Returns the scalar loss.
+
+        ps: (n, nc) class logits. tcls: (n,) assigned class (long). q: (n,) detached quality.
+        """
+        n = ps.shape[0]
+        t = torch.full_like(ps, self.cn)
+        if self.kind == "bce":
+            t[range(n), tcls] = self.cp
+            return self.bce(ps, t)
+        pred, t = ps.float(), t.float()
+        pos = torch.zeros_like(t, dtype=torch.bool)
+        pos[range(n), tcls] = True
+        t[range(n), tcls] = self.cn + (self.cp - self.cn) * q.float()
+        loss = F.binary_cross_entropy_with_logits(
+            pred, t, pos_weight=self.pos_weight, reduction="none"
+        )
+        p = pred.sigmoid()
+        if self.kind == "qfl":
+            loss = loss * (t - p).abs().pow(self.gamma)
+        else:
+            loss = loss * torch.where(pos, t, self.alpha * (p - t).abs().pow(self.gamma))
+        return loss.mean()
 
 
 class BCEBlurWithLogitsLoss(nn.Module):
@@ -602,7 +656,8 @@ class ComputeLoss:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
+        pw = cls_pos_weight(model, h, device)
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=pw)
         BCEobj = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device))
 
         # Class label smoothing https://arxiv.org/pdf/1902.04103.pdf eqn 3
@@ -629,6 +684,7 @@ class ComputeLoss:
         )
         for k in "na", "nc", "nl", "anchors", "stride":
             setattr(self, k, getattr(det, k))
+        self.cls_loss = ClsLoss(h, self.BCEcls, pw, self.cp, self.cn)
         self.box_loss = BoxLoss(h)
 
     def __call__(self, p, targets):  # predictions, targets, model
@@ -661,10 +717,7 @@ class ComputeLoss:
 
                 # Classification
                 if self.nc > 1:  # cls loss (only if multiple classes)
-                    t = torch.full_like(ps[:, 5:], self.cn, device=device)  # targets
-                    t[range(n), tcls[i]] = self.cp
-                    # t[t==self.cp] = iou.detach().clamp(0).type(t.dtype)
-                    lcls += self.BCEcls(ps[:, 5:], t)  # BCE
+                    lcls += self.cls_loss(ps[:, 5:], tcls[i], q)
 
                 # Append targets to text file
                 # with open('targets.txt', 'a') as file:
@@ -763,7 +816,8 @@ class ComputeLossOTA:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
+        pw = cls_pos_weight(model, h, device)
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=pw)
         BCEobj = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device))
 
         # Class label smoothing https://arxiv.org/pdf/1902.04103.pdf eqn 3
@@ -788,6 +842,7 @@ class ComputeLossOTA:
         )
         for k in "na", "nc", "nl", "anchors", "stride":
             setattr(self, k, getattr(det, k))
+        self.cls_loss = ClsLoss(h, self.BCEcls, pw, self.cp, self.cn)
         self.box_loss = BoxLoss(h)
 
     def __call__(self, p, targets, imgs):  # predictions, targets, model
@@ -826,9 +881,7 @@ class ComputeLossOTA:
                 # Classification
                 selected_tcls = targets[i][:, 1].long()
                 if self.nc > 1:  # cls loss (only if multiple classes)
-                    t = torch.full_like(ps[:, 5:], self.cn, device=device)  # targets
-                    t[range(n), selected_tcls] = self.cp
-                    lcls += self.BCEcls(ps[:, 5:], t)  # BCE
+                    lcls += self.cls_loss(ps[:, 5:], selected_tcls, q)
 
                 # Append targets to text file
                 # with open('targets.txt', 'a') as file:
@@ -1462,7 +1515,8 @@ class ComputeLossAuxOTA:
         h = model.hyp  # hyperparameters
 
         # Define criteria
-        BCEcls = nn.BCEWithLogitsLoss(pos_weight=cls_pos_weight(model, h, device))
+        pw = cls_pos_weight(model, h, device)
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=pw)
         BCEobj = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([h["obj_pw"]], device=device))
 
         # Class label smoothing https://arxiv.org/pdf/1902.04103.pdf eqn 3
@@ -1487,6 +1541,7 @@ class ComputeLossAuxOTA:
         )
         for k in "na", "nc", "nl", "anchors", "stride":
             setattr(self, k, getattr(det, k))
+        self.cls_loss = ClsLoss(h, self.BCEcls, pw, self.cp, self.cn)
         self.box_loss = BoxLoss(h)
 
     def __call__(self, p, targets, imgs):  # predictions, targets, model
@@ -1539,9 +1594,7 @@ class ComputeLossAuxOTA:
                 # Classification
                 selected_tcls = targets[i][:, 1].long()
                 if self.nc > 1:  # cls loss (only if multiple classes)
-                    t = torch.full_like(ps[:, 5:], self.cn, device=device)  # targets
-                    t[range(n), selected_tcls] = self.cp
-                    lcls += self.BCEcls(ps[:, 5:], t)  # BCE
+                    lcls += self.cls_loss(ps[:, 5:], selected_tcls, q)
 
                 # Append targets to text file
                 # with open('targets.txt', 'a') as file:
@@ -1570,9 +1623,7 @@ class ComputeLossAuxOTA:
                 # Classification
                 selected_tcls_aux = targets_aux[i][:, 1].long()
                 if self.nc > 1:  # cls loss (only if multiple classes)
-                    t_aux = torch.full_like(ps_aux[:, 5:], self.cn, device=device)  # targets
-                    t_aux[range(n_aux), selected_tcls_aux] = self.cp
-                    lcls += 0.25 * self.BCEcls(ps_aux[:, 5:], t_aux)  # BCE
+                    lcls += 0.25 * self.cls_loss(ps_aux[:, 5:], selected_tcls_aux, q_aux)
 
             obji = self.BCEobj(pi[..., 4], tobj)
             obji_aux = self.BCEobj(pi_aux[..., 4], tobj_aux)

@@ -282,6 +282,34 @@ BOX_IOU_NAMES = ("ciou", "iou", "giou", "diou", "eiou", "siou", "wiou1", "wiou2"
 WIOU_FIRST_INDEX = 6  # index of "wiou1" in BOX_IOU_NAMES
 
 
+def _parse_choice(key, value, names):
+    """Converts a hyp value to its index in `names`; `key` names the hyp key in error messages.
+
+    Args:
+        key: Name of the hyp key being parsed.
+        value: A name from `names` (case-insensitive) or its index. An integral float such as
+            4.0 counts as an index, because `--evolve` stores every hyp value as a float.
+        names: Tuple of the valid names.
+
+    Returns:
+        The index.
+
+    Raises:
+        ValueError: If the name is unknown or the index is out of range or not integral.
+        TypeError: If the value is a bool or not a str, int or float.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise TypeError(f"invalid {key}={value!r} (want a name or an index)")
+    if isinstance(value, str):
+        name = value.strip().lower()
+        if name not in names:
+            raise ValueError(f"invalid {key}={value!r} (want one of {', '.join(names)})")
+        return names.index(name)
+    if not float(value).is_integer() or not 0 <= value < len(names):
+        raise ValueError(f"invalid {key}={value!r} (want an integer index 0-{len(names) - 1})")
+    return int(value)
+
+
 def parse_box_iou(value):
     """Converts a `box_iou` hyp value to its index in `BOX_IOU_NAMES`.
 
@@ -296,18 +324,27 @@ def parse_box_iou(value):
         ValueError: If the name is unknown or the index is out of range or not integral.
         TypeError: If the value is a bool or not a str, int or float.
     """
-    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-        raise TypeError(f"invalid box_iou={value!r} (want a name or an index)")
-    if isinstance(value, str):
-        name = value.strip().lower()
-        if name not in BOX_IOU_NAMES:
-            raise ValueError(f"invalid box_iou={value!r} (want one of {', '.join(BOX_IOU_NAMES)})")
-        return BOX_IOU_NAMES.index(name)
-    if not float(value).is_integer() or not 0 <= value < len(BOX_IOU_NAMES):
-        raise ValueError(
-            f"invalid box_iou={value!r} (want an integer index 0-{len(BOX_IOU_NAMES) - 1})"
-        )
-    return int(value)
+    return _parse_choice("box_iou", value, BOX_IOU_NAMES)
+
+
+CLS_LOSS_NAMES = ("bce", "qfl", "vfl")
+
+
+def parse_cls_loss(value):
+    """Converts a `cls_loss` hyp value to its index in `CLS_LOSS_NAMES`.
+
+    Args:
+        value: A name from `CLS_LOSS_NAMES` (case-insensitive) or its index. An integral float
+            such as 2.0 counts as an index, because `--evolve` stores every hyp value as a float.
+
+    Returns:
+        The index.
+
+    Raises:
+        ValueError: If the name is unknown or the index is out of range or not integral.
+        TypeError: If the value is a bool or not a str, int or float.
+    """
+    return _parse_choice("cls_loss", value, CLS_LOSS_NAMES)
 
 
 def _hyp_number(hyp, key, default):
@@ -355,6 +392,33 @@ def check_box_loss(hyp):
             f"box_iou={BOX_IOU_NAMES[index]} does not support iou_alpha={alpha!r} / "
             f"iou_focal={focal!r} (want iou_alpha 1 and iou_focal 0)"
         )
+    return index
+
+
+def check_cls_loss(hyp):
+    """Validates the class-loss keys `cls_loss`, `cls_gamma` and `vfl_alpha` of a hyp dict.
+
+    A missing or None key counts as its default: `cls_loss` bce, `cls_gamma` 2.0 and `vfl_alpha`
+    0.75. `cls_gamma` must be >= 0 and `vfl_alpha` must be > 0.
+
+    Args:
+        hyp: Hyperparameter dict loaded from a hyp yaml file.
+
+    Returns:
+        The index of the class loss in `CLS_LOSS_NAMES`.
+
+    Raises:
+        ValueError: If any value is out of range.
+        TypeError: If a value has the wrong type (a bool is not accepted).
+    """
+    name = hyp.get("cls_loss")
+    index = parse_cls_loss(0 if name is None else name)
+    gamma = _hyp_number(hyp, "cls_gamma", 2.0)
+    alpha = _hyp_number(hyp, "vfl_alpha", 0.75)
+    if not gamma >= 0:
+        raise ValueError(f"invalid cls_gamma={gamma!r} (want >= 0)")
+    if not alpha > 0:
+        raise ValueError(f"invalid vfl_alpha={alpha!r} (want > 0)")
     return index
 
 

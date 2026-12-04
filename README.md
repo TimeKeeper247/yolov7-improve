@@ -23,6 +23,7 @@ recorded in the [changelog](CHANGELOG.md), not here.
 | Right-angle rotation augmentation | Random 90/180/270° rotation of training images. Unlike `degrees`, boxes stay tight because axis-aligned boxes map exactly onto axis-aligned boxes. Combined with `fliplr` it covers all 8 orientations. | hyp key `rot90: <probability>` (e.g. `0.75` in `data/hyp.scratch.tiny.yaml`) | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
 | Explicit scale range | `scale` accepts `[gain_min, gain_max]` as well as upstream's scalar `s` (→ `1-s … 1.1+s`). | hyp key `scale: [0.75, 1.5]` | [2026-11-30 · Right-angle rotation](CHANGELOG.md) |
 | Class-balanced cls loss | Per-class BCE `pos_weight = cls_pw * (n_max / n_c) ** power`, from training-label class counts, against strong class imbalance. Rare classes are upweighted and the most frequent class is left unchanged. Applies to every loss (OTA, non-OTA, P6 aux). | hyp key `cls_balance: <power>`: `0` off (default), `0.5` sqrt-damped, `1.0` full inverse frequency | [2026-12-01 · Class-balanced classification loss](CHANGELOG.md) |
+| IoU-aware classification loss | [Quality Focal](https://arxiv.org/abs/2006.04388) or [Varifocal](https://arxiv.org/abs/2008.13367) loss on the class branch, with the detached box IoU as the assigned class's target. Applies to OTA, non-OTA and P6 aux losses. Trails BCE when fine-tuning from COCO weights. | hyp keys `cls_loss: bce` (default) \| `qfl` \| `vfl`, `cls_gamma: 2.0`, `vfl_alpha: 0.75`. See [Classification loss options](#classification-loss-options). | [2026-12-04 · IoU-aware classification loss](CHANGELOG.md) |
 | Selectable box loss | Choose the box regression loss from the hyp file: CIoU (upstream), IoU, GIoU, DIoU, EIoU, SIoU or [Wise-IoU](https://arxiv.org/abs/2301.10051) v1/v2/v3, optionally with the Alpha-IoU power or Focal-EIoU weighting. Applies to OTA, non-OTA and P6 aux losses. | hyp keys `box_iou: ciou` (default), `iou_alpha: 1.0` (off), `iou_focal: 0.0` (off), `wiou_t: 0.3`. See [Box loss options](#box-loss-options). | [2026-12-04 · Selectable box loss](CHANGELOG.md) |
 | NWD box loss | [Normalized Gaussian Wasserstein Distance](https://arxiv.org/abs/2110.13389) is blended with the IoU-based box loss and the objectness target. It gives smooth gradients for small or non-overlapping boxes, where IoU gives none. | hyp keys `nwd_weight: <0-1>` (0 = off, the default), `nwd_c: <px>` (0 = dataset mean object size). See [Box loss options](#box-loss-options). | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
 | NWD label assignment | NWD is blended into the OTA assignment cost so small objects get better-ranked positives. | hyp key `nwd_assign: <0-1>` (0 = off, the default) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
@@ -150,6 +151,20 @@ Useful flags:
 Hyperparameter files are `data/hyp.scratch.{p5,p6,tiny,custom}.yaml`. Setting `loss_ota: 0`
 switches from the OTA loss to the faster plain YOLOv5-style `ComputeLoss`.
 
+### Monitoring with TensorBoard
+
+Every training run except `--evolve` writes a TensorBoard event file to `runs/train/<name>/`. It holds per-epoch train and val losses (box, obj, cls), precision, recall, mAP@.5, mAP@.5:.95 and the learning rate of each parameter group. Serve all runs from the training machine:
+
+```shell
+uv run tensorboard --logdir runs/train --bind_all   # http://<training-host>:6006/
+```
+
+`--bind_all` makes TensorBoard reachable from other machines on the network. To keep it private, leave it out and forward the port over SSH instead:
+
+```shell
+ssh -L 6006:localhost:6006 <user>@<training-host>   # then open http://localhost:6006/
+```
+
 ### Box loss options
 
 The box regression loss is chosen in the hyp file and applies to every training loss: OTA, plain `ComputeLoss` (`loss_ota: 0`) and the P6 auxiliary-head loss. Every shipped hyp file uses upstream's CIoU, and with these values training is bit-identical to upstream:
@@ -204,6 +219,39 @@ Which to try:
 - **Noisy box labels:** try `wiou3`.
 
 These were short fine-tunes, so the ranking can differ in long or from-scratch training.
+
+### Classification loss options
+
+The classification loss on the assigned predictions is chosen in the hyp file and applies to OTA, plain `ComputeLoss` and the P6 auxiliary-head loss. It only runs when the dataset has more than one class. Every shipped hyp file uses upstream's BCE, and with these values training is bit-identical to upstream:
+
+```yaml
+cls_loss: bce     # bce, qfl or vfl (or the index 0-2, which --evolve uses)
+cls_gamma: 2.0    # qfl beta / vfl gamma, >= 0
+vfl_alpha: 0.75   # vfl weight of the non-assigned class scores, > 0
+```
+
+| Option | Loss | Notes |
+| :-- | :-- | :-- |
+| `bce` (default) | BCE with target 1 for the assigned class and 0 for the others. | Upstream behaviour. |
+| `qfl` ([Quality Focal Loss, GFL](https://arxiv.org/abs/2006.04388)) | BCE against a soft target, times `\|target - p\| ** cls_gamma`. The assigned class's target is the detached box quality, the same value the objectness target uses (IoU, or IoU blended with NWD). | Ties the class score to localisation quality. |
+| `vfl` ([Varifocal Loss](https://arxiv.org/abs/2008.13367)) | The same soft target. The assigned class's BCE is weighted by its target, and the other classes' BCE by `vfl_alpha * p ** cls_gamma`. | Down-weights easy negatives only. |
+
+- Both keep the BCE `pos_weight` (`cls_pw`, `cls_balance`) and label smoothing, which maps the target `q` to `cn + (cp - cn) * q`.
+- `fl_gamma` applies to objectness only when `cls_loss` is `qfl` or `vfl`.
+- At the same `cls` gain, QFL and VFL give a much smaller loss than BCE (about 8× and 4× smaller at the start of training), so raise `cls` when using them.
+- YOLOv7's detection score is objectness × class score, and objectness already learns IoU. QFL and VFL were designed for detectors without an objectness branch.
+
+**Benchmark ([#15](https://github.com/TimeKeeper247/yolov7-improve/issues/15)).** Same setup as the box-loss benchmark, one run per variant. Run-to-run noise is about 0.005 mAP@.5:.95.
+
+| Variant | mAP@.5 | mAP@.5:.95 |
+| :-- | :-- | :-- |
+| `bce`, `cls: 0.5` | **0.297** | **0.191** |
+| `qfl`, `cls: 0.5` | 0.196 | 0.133 |
+| `qfl`, `cls: 2.0` | 0.259 | 0.171 |
+| `vfl`, `cls: 0.5` | 0.198 | 0.134 |
+| `vfl`, `cls: 2.0` | 0.264 | 0.174 |
+
+QFL and VFL trained stably but stayed below BCE, even with a 4× `cls` gain. Keep `bce` when fine-tuning from the COCO weights, whose class head was trained with BCE. Long or from-scratch training was not tested.
 
 ## Evaluation
 

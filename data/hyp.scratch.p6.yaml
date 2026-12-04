@@ -9,6 +9,9 @@ box: 0.05  # box loss gain
 cls: 0.3  # cls loss gain
 cls_pw: 1.0  # cls BCELoss positive_weight
 cls_balance: 0.0  # per-class cls pos_weight (n_max/n_c)**power: 0=off, 0.5=sqrt, 1=inverse frequency
+cls_loss: bce  # cls loss on assigned predictions: bce (upstream), qfl (Quality Focal, arXiv:2006.04388), vfl (Varifocal, arXiv:2008.13367); qfl/vfl target the assigned class with the detached box IoU; an index 0-2 also works
+cls_gamma: 2.0  # qfl beta / vfl gamma (papers: 2.0); not used by bce
+vfl_alpha: 0.75  # vfl weight of the non-assigned class scores (paper: 0.75); used by vfl only
 obj: 0.7  # obj loss gain (scale with pixels)
 obj_pw: 1.0  # obj BCELoss positive_weight
 iou_t: 0.20  # IoU training threshold

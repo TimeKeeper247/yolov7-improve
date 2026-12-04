@@ -29,7 +29,7 @@ from utils.datasets import create_dataloader, close_mosaic
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size, check_warmup, \
-    check_box_loss, parse_box_iou, BOX_IOU_NAMES, WIOU_FIRST_INDEX, warmup_iterations, check_close_mosaic
+    check_box_loss, parse_box_iou, BOX_IOU_NAMES, check_cls_loss, parse_cls_loss, CLS_LOSS_NAMES, WIOU_FIRST_INDEX, warmup_iterations, check_close_mosaic
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossOTA, cls_pos_weight
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
@@ -302,6 +302,12 @@ def train(hyp, opt, device, tb_writer=None):
         logger.info(f"Box loss: {BOX_IOU_NAMES[box_index]}{wiou_info} alpha {hyp.get('iou_alpha', 1.0)} "
                     f"focal {hyp.get('iou_focal', 0.0)}, NWD weight {hyp.get('nwd_weight', 0.0)} "
                     f"assign {hyp.get('nwd_assign', 0.0)} C={hyp.get('nwd_c') or 12.8:.1f}px")
+    cls_index = parse_cls_loss(hyp.get('cls_loss') or 0)
+    if rank in [-1, 0] and cls_index:
+        alpha_info = f" alpha {hyp.get('vfl_alpha', 0.75)}" if CLS_LOSS_NAMES[cls_index] == 'vfl' else ''
+        nc_info = ' (inactive: the cls loss only runs when nc > 1)' if nc == 1 else ''
+        logger.info(f"Cls loss: {CLS_LOSS_NAMES[cls_index]} gamma {hyp.get('cls_gamma', 2.0)}{alpha_info}; "
+                    f"fl_gamma applies to obj only{nc_info}")
     model.names = names
 
     # Start training
@@ -640,6 +646,7 @@ if __name__ == '__main__':
     check_warmup(hyp)  # fail before any data loading
     check_close_mosaic(hyp)
     hyp['box_iou'] = check_box_loss(hyp)  # name -> index, so --evolve can treat it as a number
+    hyp['cls_loss'] = check_cls_loss(hyp)  # name -> index, so --evolve can treat it as a number
 
     # Train
     logger.info(opt)
@@ -665,6 +672,9 @@ if __name__ == '__main__':
                 'cls': (1, 0.2, 4.0),  # cls loss gain
                 'cls_pw': (1, 0.5, 2.0),  # cls BCELoss positive_weight
                 'cls_balance': (1, 0.0, 1.0),  # per-class cls pos_weight power (0 = off)
+                'cls_loss': (0, 0, 2),  # cls loss index: 0=BCE, 1=QFL, 2=VFL
+                'cls_gamma': (0, 0.0, 4.0),  # QFL beta / VFL gamma
+                'vfl_alpha': (0, 0.0, 1.0),  # VFL weight of non-assigned class scores
                 'obj': (1, 0.2, 4.0),  # obj loss gain (scale with pixels)
                 'obj_pw': (1, 0.5, 2.0),  # obj BCELoss positive_weight
                 'iou_t': (0, 0.1, 0.7),  # IoU training threshold
@@ -702,6 +712,8 @@ if __name__ == '__main__':
                                  'remove warmup_steps and warmup_ratio from the hyp file')
             if 'anchors' not in hyp:  # anchors commented in hyp.yaml
                 hyp['anchors'] = 3
+            hyp['box_iou'] = check_box_loss(hyp)  # name -> index, the file is re-read here
+            hyp['cls_loss'] = check_cls_loss(hyp)
                 
         assert opt.local_rank == -1, 'DDP mode not implemented for --evolve'
         opt.notest, opt.nosave = True, True  # only test/save final epoch

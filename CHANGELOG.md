@@ -47,7 +47,20 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-04 · `pending` · Close-mosaic: final epochs without mosaic, mixup and paste_in (#10); shuffle single-GPU training
+## 2026-12-04 · `pending` · IoU-aware classification loss: Quality Focal / Varifocal (#15)
+
+### Added
+- hyp key `cls_loss` chooses the classification loss on the assigned predictions: `bce` (default, upstream), `qfl` ([Quality Focal Loss](https://arxiv.org/abs/2006.04388)) or `vfl` ([Varifocal Loss](https://arxiv.org/abs/2008.13367)). It also accepts the index 0–2, which `--evolve` uses. With `qfl` / `vfl` the assigned class's target is the detached box quality `q` from `BoxLoss` (the objectness target's value), mapped through label smoothing as `cn + (cp - cn) * q`. The other classes keep target `cn`. `ClsLoss` in `utils/loss.py` applies it in `ComputeLoss`, `ComputeLossOTA` and `ComputeLossAuxOTA` (main and aux heads). `ComputeLossBinOTA` stays BCE.
+- hyp keys `cls_gamma` (QFL β / VFL γ, default 2.0) and `vfl_alpha` (VFL weight of the non-assigned class scores, default 0.75). `check_cls_loss` / `parse_cls_loss` in `utils/general.py` validate all three at startup.
+- The three keys sit right after `cls_balance` in all four `data/hyp.scratch.*.yaml` files and in the `--evolve` meta dicts of `train.py` / `train_aux.py` (gain 0, not mutated). Hyp files without them train with BCE as before.
+- `train.py` / `train_aux.py` log `Cls loss: <name> gamma <g> ...` when `cls_loss` is not `bce`. The line notes that the loss is inactive when `nc == 1`.
+- QFL / VFL keep the BCE `pos_weight` (`cls_pw`, `cls_balance`). `fl_gamma` then applies to objectness only.
+- Benchmark (yolov7-tiny fine-tuned from COCO weights for 15 epochs at 640, multi-class small-object dataset, one run per variant): BCE 0.191 mAP@.5:.95; QFL 0.133 (`cls: 0.5`) and 0.171 (`cls: 2.0`); VFL 0.134 and 0.174. All runs trained stably. QFL / VFL give a much smaller loss than BCE at the same `cls` gain, so raise `cls` when using them.
+
+### Fixed
+- `--evolve` re-reads the hyp file and kept `box_iou` as a name, which the limit clamping can't compare with a number. The re-read hyp now goes through `check_box_loss` and `check_cls_loss`, so both keys are indices again.
+
+## 2026-12-04 · `b448c9b` · Close-mosaic: final epochs without mosaic, mixup and paste_in (#10); shuffle single-GPU training
 
 ### Added
 - hyp key `close_mosaic: N` (whole number of epochs; 0, `null` or a missing key = off): the last N epochs train on single letterboxed images, the way the model sees them at inference. Mosaic, mixup and paste_in are off in those epochs. Every other augmentation (HSV, `random_perspective` incl. `scale`/`translate`/`rot90`, flips) stays on. `check_close_mosaic` in `utils/general.py` validates it at startup. N at or above `--epochs` turns them off for the whole run.

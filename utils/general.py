@@ -224,6 +224,33 @@ def check_warmup(hyp):
     return key
 
 
+def check_close_mosaic(hyp):
+    """Validates the `close_mosaic` hyp key.
+
+    `close_mosaic` is the number of final epochs trained without mosaic, mixup and paste_in.
+    0, null or a missing key turns it off. A value at or above the epoch count turns them off
+    for the whole run.
+
+    Args:
+        hyp: Hyperparameter dict loaded from a hyp yaml file.
+
+    Returns:
+        The number of final epochs as an int.
+
+    Raises:
+        TypeError: If the value is not an int or float (a bool is not accepted).
+        ValueError: If the value is negative or not a whole number.
+    """
+    value = hyp.get("close_mosaic")
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"invalid close_mosaic={value!r} (want a whole number of epochs)")
+    if not value >= 0 or not float(value).is_integer():
+        raise ValueError(f"invalid close_mosaic={value!r} (want a whole number of epochs >= 0)")
+    return int(value)
+
+
 def warmup_iterations(hyp, nb, epochs):
     """Returns the warmup length in batch iterations.
 

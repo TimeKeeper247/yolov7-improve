@@ -99,7 +99,14 @@ def create_dataloader(
     image_weights=False,
     quad=False,
     prefix="",
+    shuffle=False,
 ):
+    """Builds a dataset and its loader.
+
+    `shuffle=True` draws a new random image order every epoch. It applies to single-process
+    training only: in DDP the `DistributedSampler` shuffles, and `rect` keeps the image order so
+    each batch holds images of similar aspect ratio.
+    """
     # Make sure only the first process in DDP process the dataset first, and the following others can use the cache
     with torch_distributed_zero_first(rank):
         dataset = LoadImagesAndLabels(
@@ -122,6 +129,9 @@ def create_dataloader(
         [os.cpu_count() // world_size, batch_size if batch_size > 1 else 0, workers]
     )  # number of workers
     sampler = torch.utils.data.distributed.DistributedSampler(dataset) if rank != -1 else None
+    if shuffle and rect:
+        logger.warning(f"{prefix}--rect keeps the image order, so the training data is not shuffled")
+    shuffle = shuffle and sampler is None and not rect
     loader = torch.utils.data.DataLoader if image_weights else InfiniteDataLoader
     # Use torch.utils.data.DataLoader() if dataset.properties will update during training else InfiniteDataLoader()
     dataloader = loader(
@@ -129,6 +139,7 @@ def create_dataloader(
         batch_size=batch_size,
         num_workers=nw,
         sampler=sampler,
+        shuffle=shuffle,
         pin_memory=True,
         collate_fn=LoadImagesAndLabels.collate_fn4 if quad else LoadImagesAndLabels.collate_fn,
     )
@@ -152,6 +163,38 @@ class InfiniteDataLoader(torch.utils.data.dataloader.DataLoader):
     def __iter__(self):
         for i in range(len(self)):
             yield next(self.iterator)
+
+
+def close_mosaic(dataloader):
+    """Turns off mosaic, mixup and paste_in for the rest of training.
+
+    Every other augmentation stays on, so each sample is one letterboxed image, as at inference.
+    `InfiniteDataLoader` workers live for the whole run and hold their own copy of the dataset,
+    so they are shut down and a new loader is built over the same dataset and sampler. Batches
+    the old workers had already prepared are dropped. A plain `DataLoader` starts new workers
+    every epoch, so it only needs the dataset flag.
+
+    Args:
+        dataloader: The training loader returned by `create_dataloader`.
+
+    Returns:
+        The loader to use from now on. In DDP each rank calls this at the same epoch.
+    """
+    dataset = dataloader.dataset
+    dataset.mosaic_closed = True
+    if not isinstance(dataloader, InfiniteDataLoader):
+        return dataloader
+    shutdown = getattr(dataloader.iterator, "_shutdown_workers", None)  # None when num_workers=0
+    if shutdown is not None:
+        shutdown()
+    return InfiniteDataLoader(
+        dataset,
+        batch_size=dataloader.batch_size,
+        num_workers=dataloader.num_workers,
+        sampler=dataloader.sampler,
+        pin_memory=dataloader.pin_memory,
+        collate_fn=dataloader.collate_fn,
+    )
 
 
 class _RepeatSampler(object):
@@ -430,6 +473,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         self.mosaic = (
             self.augment and not self.rect
         )  # load 4 images at a time into a mosaic (only during training)
+        self.mosaic_closed = False  # True turns off mosaic, mixup and paste_in (see close_mosaic)
         self.mosaic_border = [-img_size // 2, -img_size // 2]
         self.stride = stride
         self.path = path
@@ -628,7 +672,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         index = self.indices[index]  # linear, shuffled, or image_weights
 
         hyp = self.hyp
-        mosaic = self.mosaic and random.random() < hyp["mosaic"]
+        mosaic = self.mosaic and not self.mosaic_closed and random.random() < hyp["mosaic"]
         if mosaic:
             # Load mosaic
             if random.random() < 0.8:
@@ -687,7 +731,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
             # if random.random() < 0.9:
             #     labels = cutout(img, labels)
 
-            if random.random() < hyp["paste_in"]:
+            if not self.mosaic_closed and random.random() < hyp["paste_in"]:
                 sample_labels, sample_images, sample_masks = [], [], []
                 while len(sample_labels) < 30:
                     sample_labels_, sample_images_, sample_masks_ = load_samples(

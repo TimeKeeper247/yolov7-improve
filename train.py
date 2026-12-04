@@ -25,11 +25,11 @@ import test  # import test.py to get mAP after each epoch
 from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
-from utils.datasets import create_dataloader
+from utils.datasets import create_dataloader, close_mosaic
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size, check_warmup, \
-    check_box_loss, parse_box_iou, BOX_IOU_NAMES, WIOU_FIRST_INDEX, warmup_iterations
+    check_box_loss, parse_box_iou, BOX_IOU_NAMES, WIOU_FIRST_INDEX, warmup_iterations, check_close_mosaic
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossOTA, cls_pos_weight
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
@@ -246,7 +246,8 @@ def train(hyp, opt, device, tb_writer=None):
     dataloader, dataset = create_dataloader(train_path, imgsz, batch_size, gs, opt,
                                             hyp=hyp, augment=True, cache=opt.cache_images, rect=opt.rect, rank=rank,
                                             world_size=opt.world_size, workers=opt.workers,
-                                            image_weights=opt.image_weights, quad=opt.quad, prefix=colorstr('train: '))
+                                            image_weights=opt.image_weights, quad=opt.quad, prefix=colorstr('train: '),
+                                            shuffle=True)
     mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class
     nb = len(dataloader)  # number of batches
     assert mlc < nc, 'Label class %g exceeds nc=%g in %s. Possible class labels are 0-%g' % (mlc, nc, opt.data, nc - 1)
@@ -309,6 +310,11 @@ def train(hyp, opt, device, tb_writer=None):
     if rank in [-1, 0]:
         wk = check_warmup(hyp)
         logger.info(f"warmup: {nw} iterations ({wk}={hyp[wk]})")
+    close_n = check_close_mosaic(hyp)
+    close_epoch = max(epochs - close_n, 0)  # first epoch without mosaic, mixup and paste_in
+    closed_at = None  # epoch at which this run closed mosaic, for the batch preview
+    if close_n and rank in [-1, 0]:
+        logger.info(f"close_mosaic: mosaic, mixup and paste_in off from epoch {close_epoch} (last {close_n} epochs)")
     # nw = min(nw, (epochs - start_epoch) / 2 * nb)  # limit warmup to < 1/2 of training
     maps = np.zeros(nc)  # mAP per class
     results = (0, 0, 0, 0, 0, 0, 0)  # P, R, mAP@.5, mAP@.5-.95, val_loss(box, obj, cls)
@@ -345,6 +351,11 @@ def train(hyp, opt, device, tb_writer=None):
         mloss = torch.zeros(4, device=device)  # mean losses
         if rank != -1:
             dataloader.sampler.set_epoch(epoch)
+        if close_n and epoch >= close_epoch and not dataset.mosaic_closed:
+            dataloader = close_mosaic(dataloader)  # after set_epoch: the new workers start prefetching at once
+            closed_at = epoch
+            if rank in [-1, 0]:
+                logger.info(f"close_mosaic: epoch {epoch}, mosaic, mixup and paste_in off")
         pbar = enumerate(dataloader)
         logger.info(('\n' + '%10s' * 8) % ('Epoch', 'gpu_mem', 'box', 'obj', 'cls', 'total', 'labels', 'img_size'))
         if rank in [-1, 0]:
@@ -414,6 +425,9 @@ def train(hyp, opt, device, tb_writer=None):
                 elif plots and ni == 10 and wandb_logger.wandb:
                     wandb_logger.log({"Mosaics": [wandb_logger.wandb.Image(str(x), caption=x.name) for x in
                                                   save_dir.glob('train*.jpg') if x.exists()]})
+                if plots and epoch == closed_at and i < 3:
+                    f = save_dir / f'close_mosaic_batch{i}.jpg'
+                    Thread(target=plot_images, args=(imgs, targets, paths, f), daemon=True).start()
 
             # end batch ------------------------------------------------------------------------------------------------
         # end epoch ----------------------------------------------------------------------------------------------------
@@ -624,6 +638,7 @@ if __name__ == '__main__':
     with open(opt.hyp) as f:
         hyp = yaml.load(f, Loader=yaml.SafeLoader)  # load hyps
     check_warmup(hyp)  # fail before any data loading
+    check_close_mosaic(hyp)
     hyp['box_iou'] = check_box_loss(hyp)  # name -> index, so --evolve can treat it as a number
 
     # Train
@@ -677,7 +692,8 @@ if __name__ == '__main__':
                 'mosaic': (1, 0.0, 1.0),  # image mixup (probability)
                 'mixup': (1, 0.0, 1.0),   # image mixup (probability)
                 'copy_paste': (1, 0.0, 1.0),  # segment copy-paste (probability)
-                'paste_in': (1, 0.0, 1.0)}    # segment copy-paste (probability)
+                'paste_in': (1, 0.0, 1.0),    # segment copy-paste (probability)
+                'close_mosaic': (0, 0, 1000)}  # final epochs without mosaic, mixup and paste_in (not mutated)
         
         with open(opt.hyp, errors='ignore') as f:
             hyp = yaml.safe_load(f)  # load hyps dict

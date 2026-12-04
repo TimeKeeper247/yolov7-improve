@@ -47,7 +47,18 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-04 · `pending` · Selectable box loss; yolov7-tiny hyp back to CIoU (#19)
+## 2026-12-04 · `pending` · Close-mosaic: final epochs without mosaic, mixup and paste_in (#10); shuffle single-GPU training
+
+### Added
+- hyp key `close_mosaic: N` (whole number of epochs; 0, `null` or a missing key = off): the last N epochs train on single letterboxed images, the way the model sees them at inference. Mosaic, mixup and paste_in are off in those epochs. Every other augmentation (HSV, `random_perspective` incl. `scale`/`translate`/`rot90`, flips) stays on. `check_close_mosaic` in `utils/general.py` validates it at startup. N at or above `--epochs` turns them off for the whole run.
+- `close_mosaic(dataloader)` in `utils/datasets.py` sets `LoadImagesAndLabels.mosaic_closed`. For the persistent `InfiniteDataLoader` it shuts the workers down and builds a new loader over the same dataset and sampler, so the switch is exact at the epoch boundary. Cached images are not reloaded. It works with DDP (every rank switches at the same epoch), with `--resume` past the switch epoch and with `--image-weights`.
+- `train.py` / `train_aux.py` log `close_mosaic: ...` at startup and at the switch epoch, and save the first three batches of that epoch as `close_mosaic_batch{0,1,2}.jpg` in the run directory.
+- `close_mosaic: 0` in all four `data/hyp.scratch.*.yaml` after `paste_in`, and in `train.py`'s `--evolve` meta dict at the same position (gain 0, not mutated). Hyp files without the key behave as before.
+
+### Fixed
+- **Single-GPU training data was never shuffled.** Upstream's `create_dataloader` used a sequential sampler unless DDP was on, so every epoch saw the images in filename order, in the same batches. Mosaic hid most of this, because each mosaic adds three randomly chosen images. Without mosaic, as in the close-mosaic epochs, the batches are identical every epoch, and on frame-sequence data they hold near-duplicate frames. `create_dataloader` takes `shuffle=` (default `False`). The `train.py` / `train_aux.py` training loaders pass `shuffle=True`, so each epoch draws a new random order. Validation, `test.py` and `mine_errors.py` keep their fixed order. DDP is unchanged (`DistributedSampler` already shuffled). `--rect` keeps the image order, as batches must group similar aspect ratios, and logs a warning. **Single-GPU runs before and after this change are not directly comparable.**
+
+## 2026-12-04 · `b7f439f` · Selectable box loss; yolov7-tiny hyp back to CIoU (#19)
 
 ### Added
 - hyp key `box_iou` chooses the box regression loss: `ciou` (default, upstream), `iou`, `giou`, `diou`, `eiou`, `siou`, `wiou1`, `wiou2` or `wiou3`. It also accepts the index of the name in that order (0–8), which `--evolve` uses. `check_box_loss` / `parse_box_iou` in `utils/general.py` validate it at startup, and `BoxLoss` in `utils/loss.py` applies it to every training loss (OTA, non-OTA, P6 aux).

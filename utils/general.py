@@ -241,14 +241,57 @@ def check_close_mosaic(hyp):
         TypeError: If the value is not an int or float (a bool is not accepted).
         ValueError: If the value is negative or not a whole number.
     """
-    value = hyp.get("close_mosaic")
+    return _check_epochs(hyp, "close_mosaic")
+
+
+def _check_epochs(hyp, key):
+    """Returns hyp[key] as an int number of epochs; 0 when missing or null (see check_close_mosaic)."""
+    value = hyp.get(key)
     if value is None:
         return 0
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"invalid close_mosaic={value!r} (want a whole number of epochs)")
+        raise TypeError(f"invalid {key}={value!r} (want a whole number of epochs)")
     if not value >= 0 or not float(value).is_integer():
-        raise ValueError(f"invalid close_mosaic={value!r} (want a whole number of epochs >= 0)")
+        raise ValueError(f"invalid {key}={value!r} (want a whole number of epochs >= 0)")
     return int(value)
+
+
+# Defaults of the crop training and box filter hyp keys (see check_crop_hyp).
+HYP_DEFAULTS = {"box_area_thr": 0.10, "crop_random": 0.4, "crop_margin": 128, "close_crop": 0}
+
+
+def check_crop_hyp(hyp):
+    """Validates the crop training and box filter hyp keys, and fills in their defaults.
+
+    Keys (defaults in `HYP_DEFAULTS`; a missing key or null takes the default):
+      - box_area_thr: a box cut by augmentation keeps its label only if more than this fraction
+        of its area stays visible, 0 <= value < 1.
+      - crop_random: fraction of crop windows placed at random instead of on an object, 0-1.
+      - crop_margin: context kept around an anchor object, in load-scale pixels, >= 0.
+      - close_crop: final epochs trained on whole images instead of crops, a whole number >= 0.
+        A value at or above the epoch count trains on whole images for the whole run.
+    The crop keys only matter with `--train-crop` (see `utils.datasets.load_crop_mosaic`).
+
+    Args:
+        hyp: Hyperparameter dict loaded from a hyp yaml file. Modified in place: missing or null
+            keys get their default, and close_crop becomes an int.
+
+    Raises:
+        TypeError: If a value is not an int or float (a bool is not accepted).
+        ValueError: If a value is outside its range.
+    """
+    ranges = {"box_area_thr": (0, 1, False), "crop_random": (0, 1, True), "crop_margin": (0, math.inf, True)}
+    for key, (lo, hi, hi_ok) in ranges.items():
+        value = hyp.get(key)
+        if value is None:
+            hyp[key] = HYP_DEFAULTS[key]
+            continue
+        want = f"want a number >= {lo}" + ("" if hi == math.inf else f" and {'<=' if hi_ok else '<'} {hi}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"invalid {key}={value!r} ({want})")
+        if not (lo <= value <= hi if hi_ok else lo <= value < hi):
+            raise ValueError(f"invalid {key}={value!r} ({want})")
+    hyp["close_crop"] = _check_epochs(hyp, "close_crop")
 
 
 def warmup_iterations(hyp, nb, epochs):

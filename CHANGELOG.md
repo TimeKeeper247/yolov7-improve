@@ -47,7 +47,23 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-04 · `pending` · IoU-aware classification loss: Quality Focal / Varifocal (#15)
+## 2026-12-08 · `pending` · Crop training: load at deploy scale, train on object-anchored crops (#8)
+
+### Added
+- `--train-crop C` in `train.py` and `train_aux.py`: training samples are C × C crops of images loaded at `--img-size`, so objects keep their deploy size in pixels while each step processes C × C. Validation, autoanchor and the checkpoints are unchanged. C must be a multiple of the largest stride and at most `--img-size`. `--rect`, `--multi-scale` and `--quad` stop training at startup.
+- In crop mode `load_crop_mosaic` (`utils/datasets.py`) builds every mosaic and mixup sample: each of the four tiles is a window cut independently from its own image at load scale, instead of the image corner pinned to the mosaic centre. The 9-image mosaic is not used. Without mosaic, `load_crop_single` cuts one window.
+- hyp keys `crop_random` (default 0.4: fraction of windows placed uniformly at random; the rest are placed on one uniformly chosen labelled object), `crop_margin` (default 128: load-scale pixels of context around that object, shrinking to fit) and `close_crop` (default 0: final epochs trained on whole images at `--img-size`, rebuilding the loader like `close_mosaic`, and saving `close_crop_batch*.jpg`).
+- hyp key `box_area_thr` (default 0.10): a box cut by augmentation keeps its label only if more than this fraction of its area stays visible. It was hard-coded at 0.10, so the default trains as before. The segment path keeps 0.01. In crop mode the area reference is the uncut box, so cutting by the crop window and by `random_perspective` count together.
+- The four keys follow `close_mosaic` in all four `data/hyp.scratch.*.yaml` and in `train.py`'s `--evolve` meta dict. `check_crop_hyp` in `utils/general.py` validates them at startup and fills in missing keys, so `hyp.yaml` records the values used.
+- The objectness gain scales with the C × C sample size, and back to `--img-size` at the `close_crop` switch.
+- Startup logs `train_crop: ...` with C, the load size and the crop settings.
+- README *Crop training*: how samples are built, how to choose the settings, and the benchmark.
+- Benchmark (yolov7-tiny fine-tuned from COCO weights on a multi-class small-object dataset at 1280, batch 16, two runs per arm): whole images at 1280 for 10 epochs gave 0.313 mAP@.5:.95 with 10 GB of GPU memory. `--train-crop 640` for 27 epochs at roughly matched GPU time gave 0.330 with 2.7 GB, and higher recall at conf 0.25 in every object-size bucket. One final `close_crop` epoch gave 0.322.
+
+### Changed
+- `random_perspective` takes `area_thr` and `before` (the uncut boxes used as the area reference). With the defaults the output is unchanged: training samples without `--train-crop` are bit-identical to the previous version.
+
+## 2026-12-04 · `8fc0694` · IoU-aware classification loss: Quality Focal / Varifocal (#15)
 
 ### Added
 - hyp key `cls_loss` chooses the classification loss on the assigned predictions: `bce` (default, upstream), `qfl` ([Quality Focal Loss](https://arxiv.org/abs/2006.04388)) or `vfl` ([Varifocal Loss](https://arxiv.org/abs/2008.13367)). It also accepts the index 0–2, which `--evolve` uses. With `qfl` / `vfl` the assigned class's target is the detached box quality `q` from `BoxLoss` (the objectness target's value), mapped through label smoothing as `cn + (cp - cn) * q`. The other classes keep target `cn`. `ClsLoss` in `utils/loss.py` applies it in `ComputeLoss`, `ComputeLossOTA` and `ComputeLossAuxOTA` (main and aux heads). `ComputeLossBinOTA` stays BCE.

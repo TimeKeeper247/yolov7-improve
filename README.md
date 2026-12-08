@@ -29,6 +29,7 @@ recorded in the [changelog](CHANGELOG.md), not here.
 | NWD label assignment | NWD is blended into the OTA assignment cost so small objects get better-ranked positives. | hyp key `nwd_assign: <0-1>` (0 = off, the default) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
 | Explicit warmup length | Warmup is set by exactly one of `warmup_epochs` (passes over the data), `warmup_steps` (batch iterations) or `warmup_ratio` (fraction of all batches). There is no hidden 1000-iteration floor, as upstream has, which on small datasets stretches warmup over many epochs. Conflicting or missing keys fail at startup. | hyp keys `warmup_epochs: 3.0` (fractions ok, 0 disables), `warmup_steps: <n>`, `warmup_ratio: <0-1>`: set exactly one | [2026-12-03 · Exclusive warmup keys](CHANGELOG.md) |
 | Close-mosaic | The last N epochs train on single letterboxed images, as at inference: mosaic, mixup and paste_in are off and every other augmentation stays on. Mosaic breaks up scene context and gives image statistics unlike the full frames seen at inference. Finishing on full frames helps most where a class depends on where the object sits in the scene. | hyp key `close_mosaic: <epochs>` (`0` off, the default). The switch epoch's first batches are saved as `close_mosaic_batch*.jpg`. | [2026-12-04 · Close-mosaic](CHANGELOG.md) |
+| Crop training | Train on C × C crops of images loaded at the deploy size, so objects keep their deploy pixel size at a fraction of the compute and GPU memory. Mosaic tiles are independent crop windows, mostly placed on labelled objects with a context margin, with some random windows for background. Validation stays on whole images. | `--train-crop 640` with `--img-size 1280 1280`; hyp keys `crop_random: 0.4`, `crop_margin: 128`, `close_crop: 0`, `box_area_thr: 0.10`. See [Crop training](#crop-training). | [2026-12-08 · Crop training](CHANGELOG.md) |
 | Evaluation report files | `test.py` writes `per_class.csv`, `size_recall.csv` (recall per class × object-size bucket at network-input scale) and `confusion_pairs.csv` (which classes get confused with which, plus misses and false positives). | automatic on standalone `test.py` runs; `--report-conf 0.25` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
 | Re-parameterization script | `reparameterize.py` converts a P5 training checkpoint (IDetect head) into its deploy model (Detect head) for export and TensorRT builders, and checks that both give the same output at each requested input size, square or rectangular. The notebook covers only yolov7 and yolov7x among the P5 models; the script also covers yolov7-tiny. | `uv run python reparameterize.py --weights best.pt --img-size 736 1280` → `best_reparam.pt` | [2026-12-03 · Re-parameterization script](CHANGELOG.md) |
 | Error mining | `mine_errors.py` writes context crops and a CSV of every class confusion, miss and false positive, highest confidence first, ready for label review. | `uv run python mine_errors.py --weights best.pt --data data.yaml --img-size 640` → `runs/mine/<name>/` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
@@ -252,6 +253,49 @@ vfl_alpha: 0.75   # vfl weight of the non-assigned class scores, > 0
 | `vfl`, `cls: 2.0` | 0.264 | 0.174 |
 
 QFL and VFL trained stably but stayed below BCE, even with a 4× `cls` gain. Keep `bce` when fine-tuning from the COCO weights, whose class head was trained with BCE. Long or from-scratch training was not tested.
+
+### Crop training
+
+`--train-crop C` trains on C × C crops cut from images loaded at `--img-size`, the deploy size (the load scale). Objects keep their deploy size in pixels, while each training step processes only C × C pixels. Validation and autoanchor still use whole images at `--img-size`, and the trained model runs on full frames at the deploy size, because YOLO is fully convolutional. Training on whole images shrunk to C would halve the object sizes instead.
+
+```sh
+uv run python train.py --img-size 1280 1280 --train-crop 640 ...
+```
+
+- C must be a multiple of the model's largest stride (32 for P5, 64 for P6) and at most `--img-size`. `--rect`, `--multi-scale` and `--quad` are refused. `train.py` and `train_aux.py` both support it.
+- **Mosaic:** each of the four tiles is a window cut from its own image at load scale, placed independently around the random mosaic centre. Upstream's mosaic pins each image's corner to the centre, which at load scale would only ever show frame corners. Mixup also uses crop mosaics. The 9-image mosaic is not used in crop mode.
+- **Without mosaic** (`mosaic` below 1, or the `close_mosaic` epochs), a sample is one C × C window.
+- **Window placement:** with probability `1 - crop_random`, a window is placed on one labelled object, chosen uniformly, at a random position that keeps `crop_margin` pixels of context around it. The margin shrinks when the object and margin don't fit. All other windows, and every window on an image without labels, are placed uniformly at random, which keeps plain background in the training data.
+- **Cut boxes** are clipped and kept by the same rule as mosaic: over 2 px wide and high, aspect ratio under 20, and more than `box_area_thr` of the uncut box's area still visible.
+- Paste-in, HSV, flips and `random_perspective` (`scale`, `translate`, `rot90`, ...) apply as usual. The objectness gain is scaled to the C × C sample size.
+
+Hyp keys, in every `data/hyp.scratch.*.yaml`:
+
+```yaml
+box_area_thr: 0.10  # min visible fraction of a cut box's area to keep its label, 0-1; applies to all training
+crop_random: 0.4    # fraction of crop windows placed at random, 0-1; 1 = no object anchoring
+crop_margin: 128    # context around the anchor object, in load-scale pixels
+close_crop: 0       # final epochs trained on whole images at --img-size; 0 = off
+```
+
+Startup logs `train_crop: 640x640 crops of images loaded at 1280 (...)`, and `train_batch*.jpg` shows the crops. With `close_crop`, the switch epoch logs `close_crop: epoch N, ...` and saves `close_crop_batch*.jpg`.
+
+**Choosing the settings:**
+
+- **Margin:** a model trained on full frames was run on object crops with different margins. Objects kept 48% of their full-frame detections with no margin, 91% with 64 px, 93% with 128 px and 94% with 256 px. Small objects needed the most context. Margins proportional to the object size did worse than fixed pixel margins.
+- **Large objects:** objects bigger than C are always cut. P6 anchors reach about 900 px, so P6 models need a larger crop (for example 960) or full-size training.
+- **`close_crop`** needs the GPU memory of whole-image training at the same batch size. yolov7-w6 at 1280 with batch 8 does not fit in 11 GB.
+- **Speed:** for yolov7-tiny a 640 training step takes about a third of the GPU time of a 1280 step. Images are still decoded at full size, so data loading can become the bottleneck: two crop runs sharing 12 CPU cores ran about 20% slower than one alone.
+
+**Benchmark ([#8](https://github.com/TimeKeeper247/yolov7-improve/issues/8)).** yolov7-tiny fine-tuned from the COCO weights on a multi-class dataset of high-resolution frames with small objects, loaded and validated at 1280, batch 16, two runs per arm at roughly matched GPU time:
+
+| Arm | Epochs | mAP@.5 | mAP@.5:.95 (runs) | Recall at conf 0.25 | GPU memory | Wall time |
+| :-- | :-- | :-- | :-- | :-- | :-- | :-- |
+| Whole images at 1280 | 10 | 0.527 | 0.313 (0.325, 0.301) | 0.615 | 10 GB | 28–34 min |
+| `--train-crop 640` | 27 | **0.542** | **0.330** (0.336, 0.325) | **0.669** | 2.7 GB | 36–38 min |
+| `--train-crop 640`, `close_crop: 1` | 24 + 1 | 0.537 | 0.322 (0.320, 0.324) | | 2.6 GB, 10 GB in the last epoch | 34–36 min |
+
+Crop training found more objects at conf 0.25 in every object-size bucket, from under 16 px to over 96 px, in both runs. The crop runs took longer because both arms ran at once and shared the CPU for data loading. One final whole-image epoch cost as much as three crop epochs and did not help.
 
 ## Evaluation
 

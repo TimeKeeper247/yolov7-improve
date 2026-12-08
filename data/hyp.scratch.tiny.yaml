@@ -41,4 +41,8 @@ mixup: 0.05  # image mixup (probability)
 copy_paste: 0.0  # image copy paste (probability)
 paste_in: 0.05  # image copy paste (probability), use 0 for faster training
 close_mosaic: 0  # final epochs trained without mosaic, mixup and paste_in (other augmentations stay): 0=off
+box_area_thr: 0.10  # a box cut by augmentation keeps its label only if more than this fraction of its area stays visible, 0-1
+crop_random: 0.4  # --train-crop: fraction of crop windows placed at random instead of on a labelled object, 0-1: 1=no anchoring
+crop_margin: 128  # --train-crop: context kept around an anchor object, in load-scale pixels (shrinks to fit the crop)
+close_crop: 0  # --train-crop: final epochs trained on whole images at --img-size: 0=off
 loss_ota: 1 # use ComputeLossOTA, use 0 for faster training

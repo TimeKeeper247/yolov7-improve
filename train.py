@@ -25,11 +25,12 @@ import test  # import test.py to get mAP after each epoch
 from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
-from utils.datasets import create_dataloader, close_mosaic
+from utils.datasets import create_dataloader, close_mosaic, close_crop
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size, check_warmup, \
-    check_box_loss, parse_box_iou, BOX_IOU_NAMES, check_cls_loss, parse_cls_loss, CLS_LOSS_NAMES, WIOU_FIRST_INDEX, warmup_iterations, check_close_mosaic
+    check_box_loss, parse_box_iou, BOX_IOU_NAMES, check_cls_loss, parse_cls_loss, CLS_LOSS_NAMES, WIOU_FIRST_INDEX, warmup_iterations, check_close_mosaic, \
+    check_crop_hyp
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossOTA, cls_pos_weight
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
@@ -52,6 +53,7 @@ def train(hyp, opt, device, tb_writer=None):
     results_file = save_dir / 'results.txt'
 
     # Save run settings
+    check_crop_hyp(hyp)  # fills in defaults, so hyp.yaml shows the values used
     with open(save_dir / 'hyp.yaml', 'w') as f:
         yaml.dump(hyp, f, sort_keys=False)
     with open(save_dir / 'opt.yaml', 'w') as f:
@@ -232,6 +234,10 @@ def train(hyp, opt, device, tb_writer=None):
     gs = max(int(model.stride.max()), 32)  # grid size (max stride)
     nl = model.model[-1].nl  # number of detection layers (used for scaling hyp['obj'])
     imgsz, imgsz_test = [check_img_size(x, gs) for x in opt.img_size]  # verify imgsz are gs-multiples
+    crop = getattr(opt, 'train_crop', 0)  # training sample size when > 0; images still load at imgsz
+    if crop and (crop % gs or crop > imgsz or opt.rect or opt.multi_scale or opt.quad):
+        raise ValueError(f'invalid --train-crop {crop}: needs a multiple of {gs}, at most --img-size {imgsz}, '
+                         f'and no --rect, --multi-scale or --quad')
 
     # DP mode
     if cuda and rank == -1 and torch.cuda.device_count() > 1:
@@ -247,7 +253,7 @@ def train(hyp, opt, device, tb_writer=None):
                                             hyp=hyp, augment=True, cache=opt.cache_images, rect=opt.rect, rank=rank,
                                             world_size=opt.world_size, workers=opt.workers,
                                             image_weights=opt.image_weights, quad=opt.quad, prefix=colorstr('train: '),
-                                            shuffle=True)
+                                            shuffle=True, train_crop=crop)
     mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class
     nb = len(dataloader)  # number of batches
     assert mlc < nc, 'Label class %g exceeds nc=%g in %s. Possible class labels are 0-%g' % (mlc, nc, opt.data, nc - 1)
@@ -283,7 +289,7 @@ def train(hyp, opt, device, tb_writer=None):
     # Model parameters
     hyp['box'] *= 3. / nl  # scale to layers
     hyp['cls'] *= nc / 80. * 3. / nl  # scale to classes and layers
-    hyp['obj'] *= (imgsz / 640) ** 2 * 3. / nl  # scale to image size and layers
+    hyp['obj'] *= ((crop or imgsz) / 640) ** 2 * 3. / nl  # scale to training sample size and layers
     hyp['label_smoothing'] = opt.label_smoothing
     hyp['wiou_momentum'] = 1 - 0.05 ** (1 / max(hyp.get('wiou_t', 0.3) * epochs * nb, 1))  # WIoU eq. 23
     if (hyp.get('nwd_weight', 0.0) > 0 or hyp.get('nwd_assign', 0.0) > 0) and not hyp.get('nwd_c'):
@@ -319,6 +325,13 @@ def train(hyp, opt, device, tb_writer=None):
     close_n = check_close_mosaic(hyp)
     close_epoch = max(epochs - close_n, 0)  # first epoch without mosaic, mixup and paste_in
     closed_at = None  # epoch at which this run closed mosaic, for the batch preview
+    close_crop_n = int(hyp['close_crop']) if crop else 0
+    close_crop_epoch = max(epochs - close_crop_n, 0)  # first epoch trained on whole images
+    crop_closed_at = None  # epoch at which this run closed crop training, for the batch preview
+    if crop and rank in [-1, 0]:
+        logger.info(f"train_crop: {crop}x{crop} crops of images loaded at {imgsz} "
+                    f"(crop_random={hyp['crop_random']}, crop_margin={hyp['crop_margin']}), "
+                    f"whole images from epoch {close_crop_epoch if close_crop_n else 'never'}")
     if close_n and rank in [-1, 0]:
         logger.info(f"close_mosaic: mosaic, mixup and paste_in off from epoch {close_epoch} (last {close_n} epochs)")
     # nw = min(nw, (epochs - start_epoch) / 2 * nb)  # limit warmup to < 1/2 of training
@@ -362,6 +375,12 @@ def train(hyp, opt, device, tb_writer=None):
             closed_at = epoch
             if rank in [-1, 0]:
                 logger.info(f"close_mosaic: epoch {epoch}, mosaic, mixup and paste_in off")
+        if close_crop_n and epoch >= close_crop_epoch and not dataset.crop_closed:
+            dataloader = close_crop(dataloader)
+            hyp['obj'] *= (imgsz / crop) ** 2  # obj gain follows the sample size; the loss reads this dict
+            crop_closed_at = epoch
+            if rank in [-1, 0]:
+                logger.info(f"close_crop: epoch {epoch}, training on whole images at {imgsz}")
         pbar = enumerate(dataloader)
         logger.info(('\n' + '%10s' * 8) % ('Epoch', 'gpu_mem', 'box', 'obj', 'cls', 'total', 'labels', 'img_size'))
         if rank in [-1, 0]:
@@ -433,6 +452,9 @@ def train(hyp, opt, device, tb_writer=None):
                                                   save_dir.glob('train*.jpg') if x.exists()]})
                 if plots and epoch == closed_at and i < 3:
                     f = save_dir / f'close_mosaic_batch{i}.jpg'
+                    Thread(target=plot_images, args=(imgs, targets, paths, f), daemon=True).start()
+                if plots and epoch == crop_closed_at and i < 3:
+                    f = save_dir / f'close_crop_batch{i}.jpg'
                     Thread(target=plot_images, args=(imgs, targets, paths, f), daemon=True).start()
 
             # end batch ------------------------------------------------------------------------------------------------
@@ -571,6 +593,8 @@ if __name__ == '__main__':
     parser.add_argument('--batch-size', type=int, default=16, help='total batch size for all GPUs')
     parser.add_argument('--img-size', nargs='+', type=int, default=[640, 640], help='[train, test] image sizes')
     parser.add_argument('--rect', action='store_true', help='rectangular training')
+    parser.add_argument('--train-crop', type=int, default=0,
+                        help='train on crops of this size from images loaded at --img-size; 0 = off')
     parser.add_argument('--resume', nargs='?', const=True, default=False, help='resume most recent training')
     parser.add_argument('--nosave', action='store_true', help='only save final checkpoint')
     parser.add_argument('--notest', action='store_true', help='only test final epoch')
@@ -645,6 +669,7 @@ if __name__ == '__main__':
         hyp = yaml.load(f, Loader=yaml.SafeLoader)  # load hyps
     check_warmup(hyp)  # fail before any data loading
     check_close_mosaic(hyp)
+    check_crop_hyp(hyp)
     hyp['box_iou'] = check_box_loss(hyp)  # name -> index, so --evolve can treat it as a number
     hyp['cls_loss'] = check_cls_loss(hyp)  # name -> index, so --evolve can treat it as a number
 
@@ -703,7 +728,11 @@ if __name__ == '__main__':
                 'mixup': (1, 0.0, 1.0),   # image mixup (probability)
                 'copy_paste': (1, 0.0, 1.0),  # segment copy-paste (probability)
                 'paste_in': (1, 0.0, 1.0),    # segment copy-paste (probability)
-                'close_mosaic': (0, 0, 1000)}  # final epochs without mosaic, mixup and paste_in (not mutated)
+                'close_mosaic': (0, 0, 1000),  # final epochs without mosaic, mixup and paste_in (not mutated)
+                'box_area_thr': (1, 0.0, 0.5),  # min visible area fraction of a cut box to keep its label
+                'crop_random': (1, 0.0, 1.0),  # fraction of crop windows placed at random (--train-crop)
+                'crop_margin': (1, 0.0, 512.0),  # context around an anchor object in pixels (--train-crop)
+                'close_crop': (0, 0, 1000)}  # final epochs on whole images (--train-crop, not mutated)
         
         with open(opt.hyp, errors='ignore') as f:
             hyp = yaml.safe_load(f)  # load hyps dict

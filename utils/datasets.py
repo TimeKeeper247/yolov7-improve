@@ -37,6 +37,7 @@ from utils.general import (
     segments2boxes,
     resample_segments,
     clean_str,
+    HYP_DEFAULTS,
 )
 from utils.torch_utils import torch_distributed_zero_first
 
@@ -100,12 +101,16 @@ def create_dataloader(
     quad=False,
     prefix="",
     shuffle=False,
+    train_crop=0,
 ):
     """Builds a dataset and its loader.
 
     `shuffle=True` draws a new random image order every epoch. It applies to single-process
     training only: in DDP the `DistributedSampler` shuffles, and `rect` keeps the image order so
     each batch holds images of similar aspect ratio.
+
+    `train_crop` > 0 trains on crops of that size cut from images loaded at `imgsz` (see
+    `load_crop_mosaic`). 0 trains on whole images.
     """
     # Make sure only the first process in DDP process the dataset first, and the following others can use the cache
     with torch_distributed_zero_first(rank):
@@ -122,6 +127,7 @@ def create_dataloader(
             pad=pad,
             image_weights=image_weights,
             prefix=prefix,
+            train_crop=train_crop,
         )
 
     batch_size = min(batch_size, len(dataset))
@@ -180,8 +186,28 @@ def close_mosaic(dataloader):
     Returns:
         The loader to use from now on. In DDP each rank calls this at the same epoch.
     """
+    dataloader.dataset.mosaic_closed = True
+    return _restart_workers(dataloader)
+
+
+def close_crop(dataloader):
+    """Turns off crop training for the rest of training: samples are whole images at load scale.
+
+    Mosaic and the other augmentations behave as without `train_crop`. Workers are restarted as
+    in `close_mosaic`.
+
+    Returns:
+        The loader to use from now on.
+    """
     dataset = dataloader.dataset
-    dataset.mosaic_closed = True
+    dataset.crop_closed = True
+    dataset.mosaic_border = [-dataset.img_size // 2, -dataset.img_size // 2]
+    return _restart_workers(dataloader)
+
+
+def _restart_workers(dataloader):
+    """Returns a loader whose workers see the dataset's current flags (see `close_mosaic`)."""
+    dataset = dataloader.dataset
     if not isinstance(dataloader, InfiniteDataLoader):
         return dataloader
     shutdown = getattr(dataloader.iterator, "_shutdown_workers", None)  # None when num_workers=0
@@ -464,6 +490,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         stride=32,
         pad=0.0,
         prefix="",
+        train_crop=0,
     ):
         self.img_size = img_size
         self.augment = augment
@@ -474,7 +501,10 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
             self.augment and not self.rect
         )  # load 4 images at a time into a mosaic (only during training)
         self.mosaic_closed = False  # True turns off mosaic, mixup and paste_in (see close_mosaic)
-        self.mosaic_border = [-img_size // 2, -img_size // 2]
+        self.train_crop = train_crop if augment else 0  # crop size; images still load at img_size
+        self.crop_closed = False  # True turns off crop training (see close_crop)
+        out = self.train_crop or img_size  # training sample size
+        self.mosaic_border = [-out // 2, -out // 2]
         self.stride = stride
         self.path = path
         # self.albumentations = Albumentations() if augment else None
@@ -673,9 +703,12 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
 
         hyp = self.hyp
         mosaic = self.mosaic and not self.mosaic_closed and random.random() < hyp["mosaic"]
+        crop = self.train_crop and not self.crop_closed
         if mosaic:
             # Load mosaic
-            if random.random() < 0.8:
+            if crop:
+                img, labels = load_crop_mosaic(self, index)
+            elif random.random() < 0.8:
                 img, labels = load_mosaic(self, index)
             else:
                 img, labels = load_mosaic9(self, index)
@@ -683,13 +716,19 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
 
             # MixUp https://arxiv.org/pdf/1710.09412.pdf
             if random.random() < hyp["mixup"]:
-                if random.random() < 0.8:
+                if crop:
+                    img2, labels2 = load_crop_mosaic(self, random.randint(0, len(self.labels) - 1))
+                elif random.random() < 0.8:
                     img2, labels2 = load_mosaic(self, random.randint(0, len(self.labels) - 1))
                 else:
                     img2, labels2 = load_mosaic9(self, random.randint(0, len(self.labels) - 1))
                 r = np.random.beta(8.0, 8.0)  # mixup ratio, alpha=beta=8.0
                 img = (img * r + img2 * (1 - r)).astype(np.uint8)
                 labels = np.concatenate((labels, labels2), 0)
+
+        elif crop:
+            img, labels = load_crop_single(self, index)
+            shapes = None
 
         else:
             # Load image
@@ -709,8 +748,8 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                 )
 
         if self.augment:
-            # Augment imagespace
-            if not mosaic:
+            # Augment imagespace. Mosaic and crop samples have had random_perspective already.
+            if not mosaic and not crop:
                 img, labels = random_perspective(
                     img,
                     labels,
@@ -720,6 +759,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                     shear=hyp["shear"],
                     perspective=hyp["perspective"],
                     rot90=hyp.get("rot90", 0.0),
+                    area_thr=hyp.get("box_area_thr", HYP_DEFAULTS["box_area_thr"]),
                 )
 
             # img, labels = self.albumentations(img, labels)
@@ -945,9 +985,159 @@ def load_mosaic(self, index):
         perspective=self.hyp["perspective"],
         rot90=self.hyp.get("rot90", 0.0),
         border=self.mosaic_border,
+        area_thr=self.hyp.get("box_area_thr", HYP_DEFAULTS["box_area_thr"]),
     )  # border to remove
 
     return img4, labels4
+
+
+# Crop training -----------------------------------------------------------------------------------
+# With `train_crop` = C > 0, images load at load scale (long side `img_size`, the deploy size), so
+# objects keep their deploy size in pixels, and each training sample is C x C. Validation runs on
+# whole images at `img_size`.
+#
+# Sampling: with mosaic, `load_crop_mosaic` builds every mosaic and mixup sample (the 9-image
+# mosaic is not used). Without mosaic, `load_crop_single` cuts one window. Every window, a single
+# sample or one mosaic tile, is placed in one of two ways:
+#   - on one labelled object chosen uniformly, with probability 1 - crop_random. The window takes
+#     a random position that keeps crop_margin pixels around the object inside its visible part.
+#     The margin shrinks when the object and margin don't fit;
+#   - uniformly at random otherwise, and always for images without labels. These windows keep
+#     plain background in the training data.
+#
+# Boxes cut by a window edge are clipped and kept by the usual `box_candidates` rule: over 2 px
+# wide and high, aspect ratio under 20, and more than box_area_thr of the uncut box's area still
+# visible. The uncut box is the area reference, so cutting by the window and by random_perspective
+# count together.
+#
+# Hyp keys, all validated and defaulted by `utils.general.check_crop_hyp`:
+#   crop_random   fraction of windows placed at random, 0-1 (default 0.4). 1 turns anchoring off.
+#   crop_margin   context around an anchor object in load-scale pixels, >= 0 (default 128).
+#   close_crop    final epochs trained on whole images (`close_crop`), whole number (default 0).
+#   box_area_thr  visible-area fraction above, 0-1 (default 0.10). It applies to every sample.
+
+
+def _crop_origin(span, obj, win, limit, margin):
+    """Returns a window origin on one axis that puts an object inside the window's visible span.
+
+    Args:
+        span: (a, b), the visible part of the window as offsets from its origin.
+        obj: (o1, o2), the object's extent in image pixels.
+        win: window length in pixels.
+        limit: image length in pixels. Origins stay in [0, limit - win].
+        margin: wanted pixels between the object and the visible span's edges. It shrinks so
+            the object and margin fit. An object longer than the span gets any overlapping origin.
+    """
+    a, b = span
+    top = max(limit - win, 0)
+    m = max(0.0, min(margin, ((b - a) - (obj[1] - obj[0])) / 2))
+    lo, hi = sorted((obj[1] + m - b, obj[0] - m - a))
+    lo, hi = max(lo, 0), min(hi, top)
+    if lo > hi:  # the wanted origins are all outside the image: take the nearest valid one
+        return float(np.clip((lo + hi) / 2, 0, top))
+    return random.uniform(lo, hi)
+
+
+def _crop_tile(self, index, canvas, region, visible, align):
+    """Copies a window of image `index` at load scale into `region` of `canvas`.
+
+    Args:
+        canvas: HxWx3 uint8 image, modified in place.
+        region: (x1, y1, x2, y2), canvas area the window fills. A smaller image fills part of it.
+        visible: (x1, y1, x2, y2), canvas area kept in the output before random_perspective.
+        align: two letters, x then y, placing a smaller window in the region: "l"/"r", "t"/"b",
+            or "c" for centred.
+
+    Returns:
+        A tuple (labels, before), where labels is (n, 5) as class, x1, y1, x2, y2 in canvas
+        pixels clipped to the window, and before is (n, 4), the same boxes uncut.
+    """
+    img, _, (h, w) = load_image(self, index)
+    rx1, ry1, rx2, ry2 = region
+    sw, sh = min(rx2 - rx1, w), min(ry2 - ry1, h)
+    pos = {"l": 0, "t": 0, "r": 1, "b": 1, "c": 0.5}
+    px = rx1 + int((rx2 - rx1 - sw) * pos[align[0]])
+    py = ry1 + int((ry2 - ry1 - sh) * pos[align[1]])
+    span_x = (max(visible[0], px) - px, min(visible[2], px + sw) - px)
+    span_y = (max(visible[1], py) - py, min(visible[3], py + sh) - py)
+
+    labels = self.labels[index].copy()
+    boxes = xywhn2xyxy(labels[:, 1:], w, h) if len(labels) else np.zeros((0, 4))
+    anchored = (
+        len(labels)
+        and span_x[1] > span_x[0]
+        and span_y[1] > span_y[0]
+        and random.random() >= self.hyp.get("crop_random", HYP_DEFAULTS["crop_random"])
+    )
+    if anchored:
+        x1, y1, x2, y2 = boxes[random.randrange(len(boxes))]
+        margin = self.hyp.get("crop_margin", HYP_DEFAULTS["crop_margin"])
+        ox = _crop_origin(span_x, (x1, x2), sw, w, margin)
+        oy = _crop_origin(span_y, (y1, y2), sh, h, margin)
+    else:
+        ox, oy = random.uniform(0, w - sw), random.uniform(0, h - sh)
+    ox, oy = int(round(ox)), int(round(oy))
+    canvas[py : py + sh, px : px + sw] = img[oy : oy + sh, ox : ox + sw]
+
+    before = boxes + [px - ox, py - oy, px - ox, py - oy]
+    clipped = before.copy()
+    clipped[:, [0, 2]] = clipped[:, [0, 2]].clip(px, px + sw)
+    clipped[:, [1, 3]] = clipped[:, [1, 3]].clip(py, py + sh)
+    inside = (clipped[:, 2] > clipped[:, 0]) & (clipped[:, 3] > clipped[:, 1])
+    return np.concatenate((labels[inside, :1], clipped[inside]), 1), before[inside]
+
+
+def _crop_perspective(self, img, labels, before, border):
+    """Returns (img, labels) after random_perspective, with `before` as the area reference."""
+    hyp = self.hyp
+    return random_perspective(
+        img,
+        labels,
+        degrees=hyp["degrees"],
+        translate=hyp["translate"],
+        scale=hyp["scale"],
+        shear=hyp["shear"],
+        perspective=hyp["perspective"],
+        rot90=hyp.get("rot90", 0.0),
+        border=border,
+        area_thr=hyp.get("box_area_thr", HYP_DEFAULTS["box_area_thr"]),
+        before=before,
+    )
+
+
+def load_crop_mosaic(self, index):
+    """Returns (img, labels) for a 4-tile crop mosaic of size `train_crop`.
+
+    Same layout as `load_mosaic`: four tiles meet at a random centre on a 2C x 2C canvas, and
+    `random_perspective` cuts the C x C output from its middle. Each tile is a crop window of its
+    image at load scale, placed as described above, instead of the image corner nearest the centre.
+    """
+    c = self.train_crop
+    yc, xc = (int(random.uniform(c // 2, 3 * c // 2)) for _ in range(2))
+    canvas = np.full((2 * c, 2 * c, 3), 114, dtype=np.uint8)
+    visible = (c // 2, c // 2, 3 * c // 2, 3 * c // 2)
+    tiles = (
+        ((0, 0, xc, yc), "rb"),
+        ((xc, 0, 2 * c, yc), "lb"),
+        ((0, yc, xc, 2 * c), "rt"),
+        ((xc, yc, 2 * c, 2 * c), "lt"),
+    )
+    indices = [index] + random.choices(self.indices, k=3)
+    parts = [
+        _crop_tile(self, i, canvas, region, visible, align)
+        for i, (region, align) in zip(indices, tiles, strict=True)
+    ]
+    labels = np.concatenate([p[0] for p in parts], 0)
+    before = np.concatenate([p[1] for p in parts], 0)
+    return _crop_perspective(self, canvas, labels, before, self.mosaic_border)
+
+
+def load_crop_single(self, index):
+    """Returns (img, labels): one C x C crop window of image `index` at load scale."""
+    c = self.train_crop
+    canvas = np.full((c, c, 3), 114, dtype=np.uint8)
+    labels, before = _crop_tile(self, index, canvas, (0, 0, c, c), (0, 0, c, c), "cc")
+    return _crop_perspective(self, canvas, labels, before, (0, 0))
 
 
 def load_mosaic9(self, index):
@@ -1032,6 +1222,7 @@ def load_mosaic9(self, index):
         perspective=self.hyp["perspective"],
         rot90=self.hyp.get("rot90", 0.0),
         border=self.mosaic_border,
+        area_thr=self.hyp.get("box_area_thr", HYP_DEFAULTS["box_area_thr"]),
     )  # border to remove
 
     return img9, labels9
@@ -1255,8 +1446,13 @@ def random_perspective(
     perspective=0.0,
     border=(0, 0),
     rot90=0.0,
+    area_thr=0.10,
+    before=None,
 ):
     # rot90: probability of an extra random 90/180/270 deg turn on top of +/- degrees
+    # area_thr: a box keeps its label only if more than this fraction of its area stays visible
+    # before: (n, 4) xyxy boxes before any clipping, the area reference for area_thr. None uses
+    #   the boxes in targets, so clipping done before this call counts as visible area.
     # scale: scalar s -> gain in (1 - s, 1.1 + s) (upstream), or (gain_min, gain_max)
     # torchvision.transforms.RandomAffine(degrees=(-10, 10), translate=(.1, .1), scale=(.9, 1.1), shear=(-10, 10))
     # targets = [cls, xyxy]
@@ -1351,8 +1547,9 @@ def random_perspective(
             new[:, [1, 3]] = new[:, [1, 3]].clip(0, height)
 
         # filter candidates
+        box1 = targets[:, 1:5] if before is None else before
         i = box_candidates(
-            box1=targets[:, 1:5].T * s, box2=new.T, area_thr=0.01 if use_segments else 0.10
+            box1=box1.T * s, box2=new.T, area_thr=0.01 if use_segments else area_thr
         )
         targets = targets[i]
         targets[:, 1:5] = new[i]

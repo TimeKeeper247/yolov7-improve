@@ -1011,7 +1011,7 @@ def load_mosaic(self, index):
 # count together.
 #
 # Hyp keys, all validated and defaulted by `utils.general.check_crop_hyp`:
-#   crop_random   fraction of windows placed at random, 0-1 (default 0.4). 1 turns anchoring off.
+#   crop_random   fraction of windows placed at random, 0-1 (default 0.2). 1 turns anchoring off.
 #   crop_margin   context around an anchor object in load-scale pixels, >= 0 (default 128).
 #   close_crop    final epochs trained on whole images (`close_crop`), whole number (default 0).
 #   box_area_thr  visible-area fraction above, 0-1 (default 0.10). It applies to every sample.

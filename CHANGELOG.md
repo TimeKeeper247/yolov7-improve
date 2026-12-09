@@ -47,7 +47,16 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-08 · `pending` · Crop training: load at deploy scale, train on object-anchored crops (#8)
+## 2026-12-09 · `pending` · Crop training: `crop_random` default 0.2, image-weights guidance
+
+### Changed
+- `crop_random` defaults to 0.2 instead of 0.4, in `HYP_DEFAULTS` (`utils/general.py`) and all four `data/hyp.scratch.*.yaml`. Crop training with an unchanged hyp file now places 80% of windows on objects. Set `crop_random: 0.4` to keep the previous sampling.
+
+### Added
+- README *Crop training*: guidance on `--image-weights` and `crop_random`, and a second benchmark with `--image-weights` and `--cache-images`.
+- Benchmark (same setup as the crop-training entry, re-evaluated on whole images at 1280): with `--image-weights`, whole images gave 0.386 mAP@.5:.95 and `--train-crop 640` gave 0.393 (four runs, sd 0.004), with recall on objects under 16 px of 0.57 vs 0.47. Without image weights, `crop_random` 0.2 gave 0.354 vs 0.333 for 0.4, and 1.0 (no anchoring) gave about 0.21. Precision rose as more windows were anchored. Choosing the anchor object by inverse class frequency, a gradient-norm cap and a peak learning rate of 0.005 did not change mAP. 2 of 12 crop runs without image weights diverged during warmup. None of 16 with image weights did.
+
+## 2026-12-08 · `c5c0261` · Crop training: load at deploy scale, train on object-anchored crops (#8)
 
 ### Added
 - `--train-crop C` in `train.py` and `train_aux.py`: training samples are C × C crops of images loaded at `--img-size`, so objects keep their deploy size in pixels while each step processes C × C. Validation, autoanchor and the checkpoints are unchanged. C must be a multiple of the largest stride and at most `--img-size`. `--rect`, `--multi-scale` and `--quad` stop training at startup.

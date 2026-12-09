@@ -29,7 +29,7 @@ recorded in the [changelog](CHANGELOG.md), not here.
 | NWD label assignment | NWD is blended into the OTA assignment cost so small objects get better-ranked positives. | hyp key `nwd_assign: <0-1>` (0 = off, the default) | [2026-12-01 · Wise-IoU and NWD](CHANGELOG.md) |
 | Explicit warmup length | Warmup is set by exactly one of `warmup_epochs` (passes over the data), `warmup_steps` (batch iterations) or `warmup_ratio` (fraction of all batches). There is no hidden 1000-iteration floor, as upstream has, which on small datasets stretches warmup over many epochs. Conflicting or missing keys fail at startup. | hyp keys `warmup_epochs: 3.0` (fractions ok, 0 disables), `warmup_steps: <n>`, `warmup_ratio: <0-1>`: set exactly one | [2026-12-03 · Exclusive warmup keys](CHANGELOG.md) |
 | Close-mosaic | The last N epochs train on single letterboxed images, as at inference: mosaic, mixup and paste_in are off and every other augmentation stays on. Mosaic breaks up scene context and gives image statistics unlike the full frames seen at inference. Finishing on full frames helps most where a class depends on where the object sits in the scene. | hyp key `close_mosaic: <epochs>` (`0` off, the default). The switch epoch's first batches are saved as `close_mosaic_batch*.jpg`. | [2026-12-04 · Close-mosaic](CHANGELOG.md) |
-| Crop training | Train on C × C crops of images loaded at the deploy size, so objects keep their deploy pixel size at a fraction of the compute and GPU memory. Mosaic tiles are independent crop windows, mostly placed on labelled objects with a context margin, with some random windows for background. Validation stays on whole images. | `--train-crop 640` with `--img-size 1280 1280`; hyp keys `crop_random: 0.4`, `crop_margin: 128`, `close_crop: 0`, `box_area_thr: 0.10`. See [Crop training](#crop-training). | [2026-12-08 · Crop training](CHANGELOG.md) |
+| Crop training | Train on C × C crops of images loaded at the deploy size, so objects keep their deploy pixel size at a fraction of the compute and GPU memory. Mosaic tiles are independent crop windows, mostly placed on labelled objects with a context margin, with some random windows for background. Validation stays on whole images. | `--train-crop 640` with `--img-size 1280 1280`, plus `--image-weights` for imbalanced classes; hyp keys `crop_random: 0.2`, `crop_margin: 128`, `close_crop: 0`, `box_area_thr: 0.10`. See [Crop training](#crop-training). | [2026-12-08 · Crop training](CHANGELOG.md) |
 | Evaluation report files | `test.py` writes `per_class.csv`, `size_recall.csv` (recall per class × object-size bucket at network-input scale) and `confusion_pairs.csv` (which classes get confused with which, plus misses and false positives). | automatic on standalone `test.py` runs; `--report-conf 0.25` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
 | Re-parameterization script | `reparameterize.py` converts a P5 training checkpoint (IDetect head) into its deploy model (Detect head) for export and TensorRT builders, and checks that both give the same output at each requested input size, square or rectangular. The notebook covers only yolov7 and yolov7x among the P5 models; the script also covers yolov7-tiny. | `uv run python reparameterize.py --weights best.pt --img-size 736 1280` → `best_reparam.pt` | [2026-12-03 · Re-parameterization script](CHANGELOG.md) |
 | Error mining | `mine_errors.py` writes context crops and a CSV of every class confusion, miss and false positive, highest confidence first, ready for label review. | `uv run python mine_errors.py --weights best.pt --data data.yaml --img-size 640` → `runs/mine/<name>/` | [2026-12-02 · Evaluation report files](CHANGELOG.md) |
@@ -273,7 +273,7 @@ Hyp keys, in every `data/hyp.scratch.*.yaml`:
 
 ```yaml
 box_area_thr: 0.10  # min visible fraction of a cut box's area to keep its label, 0-1; applies to all training
-crop_random: 0.4    # fraction of crop windows placed at random, 0-1; 1 = no object anchoring
+crop_random: 0.2    # fraction of crop windows placed at random, 0-1; 1 = no object anchoring
 crop_margin: 128    # context around the anchor object, in load-scale pixels
 close_crop: 0       # final epochs trained on whole images at --img-size; 0 = off
 ```
@@ -296,6 +296,18 @@ Startup logs `train_crop: 640x640 crops of images loaded at 1280 (...)`, and `tr
 | `--train-crop 640`, `close_crop: 1` | 24 + 1 | 0.537 | 0.322 (0.320, 0.324) | | 2.6 GB, 10 GB in the last epoch | 34–36 min |
 
 Crop training found more objects at conf 0.25 in every object-size bucket, from under 16 px to over 96 px, in both runs. The crop runs took longer because both arms ran at once and shared the CPU for data loading. One final whole-image epoch cost as much as three crop epochs and did not help.
+
+The same setup with `--image-weights` and `--cache-images`, re-evaluated on whole images at 1280:
+
+| Arm | Runs | mAP@.5:.95 (sd) | Recall at conf 0.25 | Recall under 16 px |
+| :-- | :-- | :-- | :-- | :-- |
+| Whole images at 1280, `--image-weights` | 2 | 0.386 (0.006) | 0.676 | 0.47 |
+| `--train-crop 640`, `--image-weights`, `crop_random: 0.4` | 2 | 0.391 (0.005) | 0.694 | 0.56 |
+| `--train-crop 640`, `--image-weights`, `crop_random: 0.2` | 4 | **0.393** (0.004) | **0.693** | **0.57** |
+
+- With image weights, crop training matched whole-image training on mAP and found more small objects, with a quarter of the GPU memory. Recall was equal or higher in every size bucket.
+- `--cache-images` raised the speed of two concurrent crop runs from 2.4–2.9 to 3.0–3.4 it/s. The remaining limit is the CPU work of cutting and augmenting the crops.
+- 2 of 12 crop runs without image weights diverged during warmup and did not recover. None of 16 runs with image weights did. A peak learning rate of 0.005 instead of 0.01 gave the same mAP (0.394) and is a safe choice if a run diverges.
 
 ## Evaluation
 

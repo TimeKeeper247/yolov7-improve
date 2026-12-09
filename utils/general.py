@@ -257,7 +257,7 @@ def _check_epochs(hyp, key):
 
 
 # Defaults of the crop training and box filter hyp keys (see check_crop_hyp).
-HYP_DEFAULTS = {"box_area_thr": 0.10, "crop_random": 0.4, "crop_margin": 128, "close_crop": 0}
+HYP_DEFAULTS = {"box_area_thr": 0.10, "crop_random": 0.2, "crop_margin": 128, "close_crop": 0}
 
 
 def check_crop_hyp(hyp):

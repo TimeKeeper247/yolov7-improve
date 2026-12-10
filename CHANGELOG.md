@@ -47,7 +47,7 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-10 · `pending` · Shape-IoU box loss and Inner-IoU option
+## 2026-12-10 · `25df57e` · Shape-IoU box loss and Inner-IoU option
 
 ### Added
 - `box_iou: shape` ([Shape-IoU](https://arxiv.org/abs/2312.17663), index 9) with hyp key `shape_scale` (exponent of the target-shape weights, default 0 as in the official code). Implemented in `bbox_iou(..., Shape=True, scale=)` (`utils/general.py`) and used through `BoxLoss` (`utils/loss.py`).

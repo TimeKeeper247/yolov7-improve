@@ -223,14 +223,15 @@ In the table, IoU is intersection over union, ρ is the distance between the box
 | :-- | :-- | :-- | :-- | :-- |
 | `ciou` | 0.200 | 0.225 | 0.439 | 2885 |
 | `ciou` + `nwd_weight: 0.15` | 0.2015 | 0.233 | 0.447 | 3018 |
-| `ciou` + `nwd_weight: 0.15` + `nwd_assign: 0.15` | 0.201 | **0.247** | **0.454** | 3212 |
+| `ciou` + `nwd_weight: 0.15` + `nwd_assign: 0.15` | 0.201 | **0.247** | 0.454 | 3212 |
 | `ciou` + `inner_ratio: 0.8` | 0.2015 | 0.230 | 0.450 | 3070 |
 | `ciou` + `inner_ratio: 1.2` | **0.203** | 0.232 | 0.449 | 3022 |
+| `ciou` + `nwd_weight: 0.15` + `nwd_assign: 0.15` + `inner_ratio: 1.2` | 0.201 | **0.247** | **0.455** | 3146 |
 | `shape` (`shape_scale: 0`) | 0.2005 | 0.226 | 0.445 | 2958 |
 | `eiou` | 0.2015 | 0.222 | 0.433 | **2728** |
 | `siou` | 0.2005 | 0.235 | 0.448 | 2930 |
 
-- No option moved mAP@.5:.95 by more than 0.003. `inner_ratio: 1.2` was the only gain seen in both runs.
+- No option moved mAP@.5:.95 by more than 0.003. `inner_ratio: 1.2` was the only gain seen in both runs, and it did not hold when combined with NWD, so treat it as noise.
 - NWD in the loss and the assignment raised recall in both runs, with 5.5% fewer missed objects and 11% more false positives.
 
 Which to try:

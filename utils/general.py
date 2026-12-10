@@ -321,8 +321,13 @@ def warmup_iterations(hyp, nb, epochs):
     return round(hyp["warmup_ratio"] * epochs * nb)
 
 
-BOX_IOU_NAMES = ("ciou", "iou", "giou", "diou", "eiou", "siou", "wiou1", "wiou2", "wiou3")
+BOX_IOU_NAMES = ("ciou", "iou", "giou", "diou", "eiou", "siou", "wiou1", "wiou2", "wiou3", "shape")
 WIOU_FIRST_INDEX = 6  # index of "wiou1" in BOX_IOU_NAMES
+
+
+def is_wiou(index):
+    """Returns True if the `BOX_IOU_NAMES` index is a Wise-IoU variant."""
+    return BOX_IOU_NAMES[index].startswith("wiou")
 
 
 def _parse_choice(key, value, names):
@@ -400,11 +405,13 @@ def _hyp_number(hyp, key, default):
 
 
 def check_box_loss(hyp):
-    """Validates the box-loss keys `box_iou`, `iou_alpha` and `iou_focal` of a hyp dict.
+    """Validates the box-loss keys of a hyp dict.
 
-    A missing or None key counts as its default: `box_iou` ciou, `iou_alpha` 1 (off) and
-    `iou_focal` 0 (off). `iou_alpha` must be > 0 and `iou_focal` >= 0. The Wise-IoU variants
-    do not support `iou_alpha` != 1 or `iou_focal` != 0.
+    Keys: `box_iou`, `iou_alpha`, `iou_focal`, `inner_ratio` and `shape_scale`. A missing or None
+    key counts as its default: `box_iou` ciou, `iou_alpha` 1 (off), `iou_focal` 0 (off),
+    `inner_ratio` 1 (off) and `shape_scale` 0. `iou_alpha` and `inner_ratio` must be > 0, and
+    `iou_focal` and `shape_scale` >= 0. The Wise-IoU variants do not support `iou_alpha` != 1,
+    `iou_focal` != 0 or `inner_ratio` != 1.
 
     Args:
         hyp: Hyperparameter dict loaded from a hyp yaml file.
@@ -414,7 +421,7 @@ def check_box_loss(hyp):
 
     Raises:
         ValueError: If the legacy key `wiou` is present, or any value is out of range, or a
-            Wise-IoU variant is combined with `iou_alpha` / `iou_focal`.
+            Wise-IoU variant is combined with `iou_alpha` / `iou_focal` / `inner_ratio`.
         TypeError: If a value has the wrong type (a bool is not accepted).
     """
     if "wiou" in hyp:
@@ -430,10 +437,17 @@ def check_box_loss(hyp):
         raise ValueError(f"invalid iou_alpha={alpha!r} (want > 0; 1 = off)")
     if not focal >= 0:
         raise ValueError(f"invalid iou_focal={focal!r} (want >= 0; 0 = off)")
-    if index >= WIOU_FIRST_INDEX and (alpha != 1 or focal != 0):
+    inner = _hyp_number(hyp, "inner_ratio", 1.0)
+    shape_scale = _hyp_number(hyp, "shape_scale", 0.0)
+    if not inner > 0:
+        raise ValueError(f"invalid inner_ratio={inner!r} (want > 0; 1 = off)")
+    if not shape_scale >= 0:
+        raise ValueError(f"invalid shape_scale={shape_scale!r} (want >= 0)")
+    if is_wiou(index) and (alpha != 1 or focal != 0 or inner != 1):
         raise ValueError(
             f"box_iou={BOX_IOU_NAMES[index]} does not support iou_alpha={alpha!r} / "
-            f"iou_focal={focal!r} (want iou_alpha 1 and iou_focal 0)"
+            f"iou_focal={focal!r} / inner_ratio={inner!r} "
+            "(want iou_alpha 1, iou_focal 0 and inner_ratio 1)"
         )
     return index
 
@@ -784,9 +798,15 @@ def bbox_iou(
     alpha=1,
     gamma=0.5,
     eps=1e-7,
+    Shape=False,
+    scale=0.0,
+    inner=1.0,
 ):
     # Returns the IoU of box1 to box2. box1 is 4, box2 is nx4
-    # Variants (at most one flag): GIoU, DIoU, CIoU, SIoU, EIoU, WIoU; none = plain IoU.
+    # Variants (at most one flag): GIoU, DIoU, CIoU, SIoU, EIoU, WIoU, Shape; none = plain IoU.
+    # Shape = Shape-IoU (arXiv:2312.17663); scale is its target-shape exponent (0 = official default).
+    # inner != 1 gives the Inner-IoU form (arXiv:2311.02877 eq. 23-27) of any variant but WIoU:
+    # the loss term IoU is replaced by the IoU of auxiliary boxes (same centres, width/height * inner).
     # alpha != 1 gives the Alpha-IoU power transform (arXiv:2110.13675); with alpha == 1 and
     # Focal == False, IoU/GIoU/DIoU/CIoU are bit-identical to upstream YOLOv7.
     # Returns: a tensor (the IoU-family value), except
@@ -798,6 +818,8 @@ def bbox_iou(
     #               Focal is not supported with WIoU.
     if WIoU and Focal:
         raise RuntimeError("WIoU do not support Focal.")
+    if WIoU and inner != 1:
+        raise RuntimeError("WIoU do not support Inner-IoU (inner != 1).")
     box2 = box2.T
 
     # Get the coordinates of bounding boxes
@@ -824,13 +846,27 @@ def bbox_iou(
     if alpha != 1:
         iou = iou.pow(alpha)  # alpha iou
 
-    if CIoU or DIoU or GIoU or EIoU or SIoU or WIoU:
+    if inner != 1:
+        # Auxiliary boxes share each box's centre; width and height are scaled by inner
+        c1_x, c1_y = (b1_x1 + b1_x2) / 2, (b1_y1 + b1_y2) / 2
+        c2_x, c2_y = (b2_x1 + b2_x2) / 2, (b2_y1 + b2_y2) / 2
+        hw1, hh1 = (b1_x2 - b1_x1) * inner / 2, (b1_y2 - b1_y1) * inner / 2
+        hw2, hh2 = (b2_x2 - b2_x1) * inner / 2, (b2_y2 - b2_y1) * inner / 2
+        inner_inter = (torch.min(c1_x + hw1, c2_x + hw2) - torch.max(c1_x - hw1, c2_x - hw2)).clamp(
+            0
+        ) * (torch.min(c1_y + hh1, c2_y + hh2) - torch.max(c1_y - hh1, c2_y - hh2)).clamp(0)
+        inner_union = (w1 * h1 + w2 * h2) * inner**2 - inner_inter + eps
+        iou_inner = inner_inter / inner_union
+        if alpha != 1:
+            iou_inner = iou_inner.pow(alpha)
+
+    if CIoU or DIoU or GIoU or EIoU or SIoU or WIoU or Shape:
         cw = torch.max(b1_x2, b2_x2) - torch.min(
             b1_x1, b2_x1
         )  # convex (smallest enclosing box) width
         ch = torch.max(b1_y2, b2_y2) - torch.min(b1_y1, b2_y1)  # convex height
         if (
-            CIoU or DIoU or EIoU or SIoU or WIoU
+            CIoU or DIoU or EIoU or SIoU or WIoU or Shape
         ):  # Distance or Complete IoU https://arxiv.org/abs/1911.08287v1
             c2 = cw**2 + ch**2  # convex diagonal squared
             rho2 = (
@@ -875,6 +911,23 @@ def bbox_iou(
                     1 - torch.exp(-1 * omiga_h), 4
                 )
                 out = iou - torch.pow(0.5 * (distance_cost + shape_cost) + eps, alpha)  # SIoU
+            elif Shape:
+                # Shape-IoU https://arxiv.org/abs/2312.17663 (official shapeiou.py); box2 is the target
+                ws, hs = w2**scale, h2**scale
+                ww = 2 * ws / (ws + hs)
+                hh = 2 * hs / (ws + hs)
+                dx2 = (b2_x1 + b2_x2 - b1_x1 - b1_x2) ** 2 / 4
+                dy2 = (b2_y1 + b2_y2 - b1_y1 - b1_y2) ** 2 / 4
+                if alpha != 1:
+                    dx2 = dx2**alpha
+                    dy2 = dy2**alpha
+                distance = (hh * dx2 + ww * dy2) / c2
+                omega_w = hh * torch.abs(w1 - w2) / torch.max(w1, w2)
+                omega_h = ww * torch.abs(h1 - h2) / torch.max(h1, h2)
+                shape_cost = torch.pow(1 - torch.exp(-omega_w), 4) + torch.pow(
+                    1 - torch.exp(-omega_h), 4
+                )
+                out = iou - (distance + _alpha_pow(0.5 * shape_cost, alpha, eps))  # Shape-IoU
             elif WIoU:
                 # https://arxiv.org/abs/2301.10051: detach only the enclosing-box term (eq. 17)
                 return iou, torch.exp(rho2 / c2.detach())
@@ -885,6 +938,8 @@ def bbox_iou(
             out = iou - _alpha_pow((c_area - union) / c_area, alpha, eps)  # GIoU
     else:
         out = iou  # IoU
+    if inner != 1:
+        out = out - iou + iou_inner  # Inner-IoU: L_Inner-X = L_X + IoU - IoU_inner
     if Focal:
         return out, torch.pow(inter / (union + eps), gamma)
     return out

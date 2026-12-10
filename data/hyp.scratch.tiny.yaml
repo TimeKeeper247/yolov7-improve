@@ -15,10 +15,12 @@ vfl_alpha: 0.75  # vfl weight of the non-assigned class scores (paper: 0.75); us
 obj: 1.0  # obj loss gain (scale with pixels)
 obj_pw: 1.0  # obj BCELoss positive_weight
 iou_t: 0.20  # IoU training threshold
-box_iou: ciou  # box loss: ciou (upstream), iou, giou, diou, eiou, siou, wiou1, wiou2, wiou3 (names are case-insensitive; an index 0-8 in this order also works; wiou: arXiv:2301.10051)
+box_iou: ciou  # box loss: ciou (upstream), iou, giou, diou, eiou, siou, wiou1, wiou2, wiou3, shape (names are case-insensitive; an index 0-9 in this order also works; wiou: arXiv:2301.10051, shape: arXiv:2312.17663)
 wiou_t: 0.3  # WIoU v2/v3 running-mean horizon as a fraction of total epochs (paper eq. 23: t=34 of 120)
 iou_alpha: 1.0  # Alpha-IoU power on the box loss (arXiv:2110.13675), > 0: 1=off; not used by wiou1-3
 iou_focal: 0.0  # Focal-EIoU style loss weight IoU**gamma (arXiv:2101.08158), >= 0: 0=off, paper uses 0.5 with eiou; not used by wiou1-3
+inner_ratio: 1.0  # Inner-IoU auxiliary box scale (arXiv:2311.02877), > 0: 1=off; <1 helps high-IoU samples, >1 low-IoU/small objects (paper range 0.5-1.5); not used by wiou1-3
+shape_scale: 0.0  # Shape-IoU scale exponent for the target-shape weights (arXiv:2312.17663), >= 0; 0 = official code default; used by box_iou shape only
 nwd_weight: 0.0  # NWD share of box loss and obj target (arXiv:2110.13389): 0=off, 1=NWD only
 nwd_assign: 0.0  # NWD share of the OTA label-assignment cost: 0=off
 nwd_c: 0.0  # NWD constant C in pixels (paper: dataset mean object size sqrt(wh)); 0=auto from dataset

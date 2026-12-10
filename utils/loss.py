@@ -17,6 +17,7 @@ from utils.general import (
     BOX_IOU_NAMES,
     CLS_LOSS_NAMES,
     WIOU_FIRST_INDEX,
+    is_wiou,
     parse_box_iou,
     parse_cls_loss,
 )
@@ -85,7 +86,14 @@ class WIoU:
         return loss, iou
 
 
-_BBOX_IOU_FLAGS = {"ciou": "CIoU", "giou": "GIoU", "diou": "DIoU", "eiou": "EIoU", "siou": "SIoU"}
+_BBOX_IOU_FLAGS = {
+    "ciou": "CIoU",
+    "giou": "GIoU",
+    "diou": "DIoU",
+    "eiou": "EIoU",
+    "siou": "SIoU",
+    "shape": "Shape",
+}
 
 
 class BoxLoss:
@@ -97,10 +105,14 @@ class BoxLoss:
     - `iou_alpha`: Alpha-IoU power (arXiv:2110.13675), > 0, 1 = off. Not used by Wise-IoU.
     - `iou_focal`: Focal-EIoU style exponent gamma (arXiv:2101.08158), >= 0, 0 = off. Weights the
       loss of each box by IoU ** gamma and divides by the summed weights. Not used by Wise-IoU.
+    - `inner_ratio`: Inner-IoU auxiliary box scale (arXiv:2311.02877), > 0, 1 = off. Not used by
+      Wise-IoU.
+    - `shape_scale`: Shape-IoU scale exponent (arXiv:2312.17663), >= 0, 0 = official default. Only
+      used by `box_iou: shape`.
     - `wiou_momentum`: running-mean momentum of Wise-IoU v2/v3.
     - `nwd_weight` (NWD share of the box loss and objectness target), `nwd_assign` (NWD share of
       the OTA assignment cost) and `nwd_c` (NWD constant C in pixels).
-    The objectness target is the variant's value without the alpha power.
+    The objectness target is the variant's value without the alpha power and the Inner-IoU form.
     With the defaults it reproduces upstream exactly.
     """
 
@@ -114,14 +126,17 @@ class BoxLoss:
             index = parse_box_iou(0 if h.get("box_iou") is None else h["box_iou"])
         self.alpha = h.get("iou_alpha", 1.0)
         self.focal = h.get("iou_focal", 0.0)
+        self.inner = h.get("inner_ratio", 1.0)
         self.wiou = None
         self.flag = {}
-        if index >= WIOU_FIRST_INDEX:
+        if is_wiou(index):
             version = index - WIOU_FIRST_INDEX + 1
             momentum = h.get("wiou_momentum", 1 - 0.5 ** (1 / 7000))
             self.wiou = WIoU(version, momentum=momentum)
         elif BOX_IOU_NAMES[index] != "iou":
             self.flag = {_BBOX_IOU_FLAGS[BOX_IOU_NAMES[index]]: True}
+            if BOX_IOU_NAMES[index] == "shape":
+                self.flag["scale"] = h.get("shape_scale", 0.0)
 
     def __call__(self, pbox, tbox, stride):
         """Returns (box loss term, q): q (n,) is the detached quality used as objectness target.
@@ -141,6 +156,7 @@ class BoxLoss:
                 alpha=self.alpha,
                 Focal=self.focal > 0,
                 gamma=self.focal,
+                inner=self.inner,
             )  # iou(prediction, target)
             if self.focal > 0:
                 iou, weight = out
@@ -149,7 +165,7 @@ class BoxLoss:
             else:
                 iou = out
                 lbox = (1.0 - iou).mean()  # iou loss
-            if self.alpha != 1:
+            if self.alpha != 1 or self.inner != 1:
                 with torch.no_grad():
                     iou = bbox_iou(pbox.T, tbox, x1y1x2y2=False, **self.flag)
             q = iou.detach().clamp(0)

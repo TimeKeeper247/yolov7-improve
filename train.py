@@ -29,7 +29,7 @@ from utils.datasets import create_dataloader, close_mosaic, close_crop
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr, mean_object_size, check_warmup, \
-    check_box_loss, parse_box_iou, BOX_IOU_NAMES, check_cls_loss, parse_cls_loss, CLS_LOSS_NAMES, WIOU_FIRST_INDEX, warmup_iterations, check_close_mosaic, \
+    check_box_loss, parse_box_iou, BOX_IOU_NAMES, check_cls_loss, parse_cls_loss, CLS_LOSS_NAMES, is_wiou, warmup_iterations, check_close_mosaic, \
     check_crop_hyp
 from utils.google_utils import attempt_download
 from utils.loss import ComputeLoss, ComputeLossOTA, cls_pos_weight
@@ -303,10 +303,12 @@ def train(hyp, opt, device, tb_writer=None):
                     f"{[round(x, 3) for x in cls_pos_weight(model, hyp, device).tolist()]}")
     box_index = parse_box_iou(hyp.get('box_iou') or 0)
     if rank in [-1, 0] and (box_index or hyp.get('iou_alpha', 1.0) != 1 or hyp.get('iou_focal', 0.0) > 0
+                            or hyp.get('inner_ratio', 1.0) != 1 or hyp.get('shape_scale', 0.0) != 0
                             or hyp.get('nwd_weight', 0.0) > 0 or hyp.get('nwd_assign', 0.0) > 0):
-        wiou_info = f" (WIoU momentum {hyp['wiou_momentum']:.2e})" if box_index >= WIOU_FIRST_INDEX else ''
+        wiou_info = f" (WIoU momentum {hyp['wiou_momentum']:.2e})" if is_wiou(box_index) else ''
         logger.info(f"Box loss: {BOX_IOU_NAMES[box_index]}{wiou_info} alpha {hyp.get('iou_alpha', 1.0)} "
-                    f"focal {hyp.get('iou_focal', 0.0)}, NWD weight {hyp.get('nwd_weight', 0.0)} "
+                    f"focal {hyp.get('iou_focal', 0.0)} inner {hyp.get('inner_ratio', 1.0)} "
+                    f"shape_scale {hyp.get('shape_scale', 0.0)}, NWD weight {hyp.get('nwd_weight', 0.0)} "
                     f"assign {hyp.get('nwd_assign', 0.0)} C={hyp.get('nwd_c') or 12.8:.1f}px")
     cls_index = parse_cls_loss(hyp.get('cls_loss') or 0)
     if rank in [-1, 0] and cls_index:
@@ -703,10 +705,12 @@ if __name__ == '__main__':
                 'obj': (1, 0.2, 4.0),  # obj loss gain (scale with pixels)
                 'obj_pw': (1, 0.5, 2.0),  # obj BCELoss positive_weight
                 'iou_t': (0, 0.1, 0.7),  # IoU training threshold
-                'box_iou': (0, 0, 8),  # box loss index: 0=CIoU, 1=IoU, 2=GIoU, 3=DIoU, 4=EIoU, 5=SIoU, 6/7/8=WIoU v1/v2/v3
+                'box_iou': (0, 0, 9),  # box loss index: 0=CIoU, 1=IoU, 2=GIoU, 3=DIoU, 4=EIoU, 5=SIoU, 6/7/8=WIoU v1/v2/v3, 9=Shape-IoU
                 'wiou_t': (1, 0.05, 1.0),  # WIoU running-mean horizon (fraction of epochs)
                 'iou_alpha': (0, 0.1, 10.0),  # Alpha-IoU power (1 = off)
                 'iou_focal': (0, 0.0, 2.0),  # Focal-EIoU style exponent gamma (0 = off)
+                'inner_ratio': (0, 0.5, 1.5),  # Inner-IoU auxiliary box ratio (1 = off)
+                'shape_scale': (0, 0.0, 4.0),  # Shape-IoU scale exponent (0 = official default)
                 'nwd_weight': (1, 0.0, 1.0),  # NWD share of box loss
                 'nwd_assign': (1, 0.0, 1.0),  # NWD share of OTA assignment cost
                 'nwd_c': (0, 0.0, 256.0),  # NWD constant C in pixels (0 = auto)

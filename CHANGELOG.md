@@ -47,7 +47,15 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
-## 2026-12-09 · `pending` · Crop training: `crop_random` default 0.2, image-weights guidance
+## 2026-12-10 · `pending` · Shape-IoU box loss and Inner-IoU option
+
+### Added
+- `box_iou: shape` ([Shape-IoU](https://arxiv.org/abs/2312.17663), index 9) with hyp key `shape_scale` (exponent of the target-shape weights, default 0 as in the official code). Implemented in `bbox_iou(..., Shape=True, scale=)` (`utils/general.py`) and used through `BoxLoss` (`utils/loss.py`).
+- Hyp key `inner_ratio` ([Inner-IoU](https://arxiv.org/abs/2311.02877), default 1.0 = off): the IoU term of any non-Wise-IoU box loss is computed on auxiliary boxes scaled by this ratio around each box's centre. The objectness target still uses the real boxes. Combining it with `wiou1`-`wiou3` stops training at startup.
+- Both keys are in all four `data/hyp.scratch.*.yaml` (after `iou_focal`) and in the `--evolve` bounds of `train.py` and `train_aux.py`. `box_iou` now evolves over 0-9.
+- Benchmark (yolov7-tiny, 15-epoch fine-tune at 640, small-object multi-class dataset, `--image-weights`, two runs each): no box-loss option moved mAP@.5:.95 by more than 0.003 from CIoU's 0.200. `inner_ratio: 1.2` gave 0.203 in both runs. `nwd_weight: 0.15` with `nwd_assign: 0.15` raised 16-32 px recall at conf 0.25 from 0.225 to 0.247, with 5.5% fewer missed objects and 11% more false positives. Shape-IoU (scale 0), SIoU, EIoU and `inner_ratio: 0.8` matched CIoU.
+
+## 2026-12-09 · `caa4be4` · Crop training: `crop_random` default 0.2, image-weights guidance
 
 ### Changed
 - `crop_random` defaults to 0.2 instead of 0.4, in `HYP_DEFAULTS` (`utils/general.py`) and all four `data/hyp.scratch.*.yaml`. Crop training with an unchanged hyp file now places 80% of windows on objects. Set `crop_random: 0.4` to keep the previous sampling.

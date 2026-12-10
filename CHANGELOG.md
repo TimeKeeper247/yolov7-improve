@@ -47,6 +47,11 @@ Typo fixes, formatting, comment-only and small doc tweaks do **not** get an entr
 
 ---
 
+## 2026-12-10 · `pending` · yolov7-tiny hyp: right-angle rotation off by default
+
+### Changed
+- `data/hyp.scratch.tiny.yaml`: `rot90` is `0.0` (was `0.75`), the same as every other hyp file. On two fixed-camera datasets, fine-tuning yolov7-tiny with `rot90: 0.75` lowered mAP@.5:.95 by 0.008 and 0.032 (two runs per setting, run-to-run spread at most 0.004). Set `rot90` explicitly when objects really appear in every orientation. yolov7-tiny results trained with this hyp file are not comparable with runs before this change.
+
 ## 2026-12-10 · `25df57e` · Shape-IoU box loss and Inner-IoU option
 
 ### Added
